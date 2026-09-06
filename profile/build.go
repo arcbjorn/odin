@@ -9,12 +9,14 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/arcbjorn/odin/agent"
 	"github.com/arcbjorn/odin/model"
 	"github.com/arcbjorn/odin/tools"
+	"github.com/arcbjorn/odin/transcript"
 )
 
 // Runtime is a profile assembled into live components.
@@ -37,6 +39,10 @@ type Runtime struct {
 	// switch takes effect without rebuilding the agent or losing history.
 	Chat *agent.Loop
 
+	// Transcript records the gateway's conversation. Opened whenever a
+	// gateway is configured or the recall toolset is enabled; nil otherwise.
+	Transcript *transcript.Store
+
 	// DB is nil when the db toolset is not enabled.
 	DB       *sql.DB
 	Store    *tools.SQLite
@@ -48,10 +54,16 @@ type Runtime struct {
 
 // Close releases resources held by the runtime.
 func (r *Runtime) Close() error {
-	if r.DB != nil {
-		return r.DB.Close()
+	var first error
+	if r.Transcript != nil {
+		first = r.Transcript.Close()
 	}
-	return nil
+	if r.DB != nil {
+		if err := r.DB.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // Build turns a loaded profile into a runnable agent.
@@ -210,6 +222,21 @@ func Build(p *Profile, log *slog.Logger) (*Runtime, error) {
 		}
 	}
 
+	if p.Config.Telegram.TokenEnv != "" || p.HasToolset("recall") {
+		store, err := transcript.Open(filepath.Join(p.StateDir, "transcript.sqlite"), location)
+		if err != nil {
+			rt.Close()
+			return nil, err
+		}
+		rt.Transcript = store
+		if p.HasToolset("recall") {
+			if err := rt.Tools.Register(store.Tool()); err != nil {
+				rt.Close()
+				return nil, err
+			}
+		}
+	}
+
 	if p.HasToolset("shell") {
 		// A read-only ops primitive whose safety is the OS user it runs as, not
 		// application logic. See tools.Shell. Enable it only for a profile whose
@@ -260,6 +287,22 @@ func Build(p *Profile, log *slog.Logger) (*Runtime, error) {
 
 // buildWeb assembles the web toolset. Search is only wired when a backend URL
 // is configured — an absent capability beats one that always errors.
+// BuildTranscriber resolves the [transcribe] table; nil when unset.
+func BuildTranscriber(p *Profile) (*model.Transcriber, error) {
+	c := p.Config.Transcribe
+	if c.URL == "" {
+		return nil, nil
+	}
+	key := ""
+	if c.APIKeyEnv != "" {
+		key = os.Getenv(c.APIKeyEnv)
+		if key == "" {
+			return nil, fmt.Errorf("transcribe: env var %s is unset or empty", c.APIKeyEnv)
+		}
+	}
+	return model.NewTranscriber(model.TranscriberConfig{URL: c.URL, APIKey: key, Model: c.Model})
+}
+
 // buildGit resolves the [git] table. Both values are env var names; an unset
 // variable refuses the profile at build rather than failing the first brief.
 func buildGit(p *Profile, location *time.Location) (*tools.Git, error) {
