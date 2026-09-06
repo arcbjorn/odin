@@ -133,6 +133,31 @@ api_env = "AGENTIC_GIT_API"                 # e.g. http://100.64.0.1:2224
 token_env = "AGENTIC_GIT_TOKEN"
 ```
 
+The `recall` toolset searches the gateway transcript — every message in and
+out, recorded in `state/transcript.sqlite` with FTS5 — so "what did I tell
+you about X" is a lookup, not a guess. The same store restores each chat's
+recent conversation after a restart, and `odin transcript --profile NAME
+--since 7d [--search WORDS]` prints it for the operator. A conversation that
+goes idle past the session TTL (or is cleared with `/new`) first gets one
+silent archival turn, in which the agent writes down anything worth keeping
+before the context is dropped; its reply is never sent.
+
+Telegram voice notes are transcribed and enter the conversation as the
+user's words, marked as machine-transcribed, when `[transcribe]` names an
+OpenAI-compatible `/audio/transcriptions` endpoint:
+
+```toml
+[transcribe]
+url = "https://api.groq.com/openai/v1/audio/transcriptions"
+api_key_env = "GROQ_API_KEY"
+model = "whisper-large-v3"
+```
+
+A scheduled job that has nothing to say replies with exactly `NO_REPLY`
+(surrounding text up to a few hundred characters is tolerated) and nothing is
+sent — a fixed token is what a model reliably produces when asked for
+silence, where "output nothing" invites narration.
+
 A system file under `notes/` is the agent's own memory: it may be absent or
 empty, and every system file is re-read when it changes on disk, so what the
 agent writes to it is in force on the next turn rather than after a restart.
