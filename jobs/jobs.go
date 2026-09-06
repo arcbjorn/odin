@@ -74,6 +74,7 @@ func Load(profileDir string) (*Set, error) {
 			Prompt:   prompt,
 			Skills:   e.Skills,
 			Enabled:  e.Enabled,
+			MaxTurns: e.MaxTurns,
 		})
 	}
 
@@ -106,6 +107,7 @@ type entry struct {
 	Prompt   string
 	Skills   []string
 	Enabled  bool
+	MaxTurns int
 }
 
 // parseManifest reads repeated [[job]] tables.
@@ -182,6 +184,12 @@ func parseManifest(src string) ([]entry, error) {
 				return nil, fmt.Errorf("line %d: enabled: expected true or false", lineNo)
 			}
 			e.Enabled = b
+		case "max_turns":
+			n, err := strconv.Atoi(value)
+			if err != nil || n <= 0 {
+				return nil, fmt.Errorf("line %d: max_turns: expected a positive integer", lineNo)
+			}
+			e.MaxTurns = n
 		default:
 			return nil, fmt.Errorf("line %d: unknown key %q", lineNo, key)
 		}
