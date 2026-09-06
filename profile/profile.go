@@ -18,11 +18,14 @@
 package profile
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,6 +39,9 @@ type Profile struct {
 	// System is the ordered, stable composition of every configured system
 	// file. Soul remains available for callers that only need the primary file.
 	System string
+	// sys is the reload state behind CurrentSystem. A pointer, so the shallow
+	// copies made to build one provider share it rather than copying a lock.
+	sys *systemState
 
 	Config Config
 
@@ -71,6 +77,8 @@ type Config struct {
 
 	Telegram TelegramConfig
 	Web      WebConfig
+	// Git configures the git toolset; required when "git" is in Toolsets.
+	Git      GitConfig
 	Database DatabaseConfig
 	ToolRegs []ToolRegConfig
 }
@@ -111,6 +119,17 @@ type WebConfig struct {
 	// SearchURL points at a self-hosted SearXNG instance. Empty means no
 	// search tool is offered at all.
 	SearchURL string
+}
+
+// GitConfig points the git toolset at an agentic-git JSON API. Both values
+// name environment variables: the address is tailnet-only and the token is a
+// secret, so neither belongs in a file that is committed.
+type GitConfig struct {
+	// APIEnv names the env var holding the API root, e.g. http://100.64.0.1:2224.
+	APIEnv string
+	// TokenEnv names the env var holding the bearer token whose scope is the
+	// whole security boundary: a repository it was not granted does not exist.
+	TokenEnv string
 }
 
 // ProviderConfig is one entry in the fallback chain.
@@ -188,6 +207,7 @@ var knownToolsets = map[string]bool{
 	"web":     true, // fetch + search
 	"shell":   true, // ops shell; confine its service user and credentials
 	"toolreg": true, // remote typed tool registries ([[toolreg]] tables)
+	"git":     true, // commit history through an agentic-git API ([git] table)
 }
 
 // Load reads and validates the profile named by name under root.
@@ -239,29 +259,11 @@ func Load(root, name string) (*Profile, error) {
 		p.Config.SystemFiles = []string{"SOUL.md"}
 	}
 
-	var systemParts []string
-	for i, name := range p.Config.SystemFiles {
-		path, err := profileFile(p.Dir, name)
-		if err != nil {
-			return nil, fmt.Errorf("system_files[%d]: %w", i, err)
-		}
-		body, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read system file %q for profile %q: %w", name, p.Name, err)
-		}
-		bodyText := strings.TrimSpace(string(body))
-		if bodyText == "" {
-			return nil, fmt.Errorf("system file %q for profile %q is empty", name, p.Name)
-		}
-		if name == "SOUL.md" {
-			p.Soul = bodyText
-		}
-		systemParts = append(systemParts, bodyText)
+	soul, system, stamps, err := composeSystem(p.Dir, p.Name, p.Config.SystemFiles)
+	if err != nil {
+		return nil, err
 	}
-	if p.Soul == "" {
-		return nil, fmt.Errorf("system_files must include SOUL.md")
-	}
-	p.System = strings.Join(systemParts, "\n\n")
+	p.Soul, p.System, p.sys = soul, system, &systemState{stamps: stamps}
 
 	if err := p.validate(); err != nil {
 		return nil, fmt.Errorf("profile %q: %w", name, err)
@@ -269,9 +271,117 @@ func Load(root, name string) (*Profile, error) {
 	return p, nil
 }
 
+// systemState guards Soul, System, and the file stamps across CurrentSystem
+// calls from the job loop and chat turns at once.
+type systemState struct {
+	mu     sync.Mutex
+	stamps []systemStamp
+}
+
+// systemStamp remembers a system file's identity so CurrentSystem can tell
+// whether it changed without re-reading every file on every turn.
+type systemStamp struct {
+	name    string
+	path    string // empty while an optional file is absent
+	modTime time.Time
+	size    int64
+}
+
+// optionalSystemFile reports whether a system file may be absent or empty.
+// Files under notes/ are the agent's own: it writes them, and a profile that
+// has not accumulated any yet is not misconfigured.
+func optionalSystemFile(name string) bool {
+	return strings.HasPrefix(filepath.ToSlash(filepath.Clean(name)), "notes/")
+}
+
+// composeSystem reads the system files in order into one prompt.
+func composeSystem(dir, profile string, names []string) (soul, system string, stamps []systemStamp, err error) {
+	var parts []string
+	for i, name := range names {
+		if optionalSystemFile(name) {
+			if _, statErr := os.Stat(filepath.Join(dir, filepath.Clean(name))); errors.Is(statErr, fs.ErrNotExist) {
+				stamps = append(stamps, systemStamp{name: name})
+				continue
+			}
+		}
+		path, err := profileFile(dir, name)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("system_files[%d]: %w", i, err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("system_files[%d]: %w", i, err)
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("read system file %q for profile %q: %w", name, profile, err)
+		}
+		stamps = append(stamps, systemStamp{name: name, path: path, modTime: info.ModTime(), size: info.Size()})
+		text := strings.TrimSpace(string(body))
+		if text == "" {
+			if optionalSystemFile(name) {
+				continue
+			}
+			return "", "", nil, fmt.Errorf("system file %q for profile %q is empty", name, profile)
+		}
+		if name == "SOUL.md" {
+			soul = text
+		}
+		parts = append(parts, text)
+	}
+	if soul == "" {
+		return "", "", nil, fmt.Errorf("system_files must include SOUL.md")
+	}
+	return soul, strings.Join(parts, "\n\n"), stamps, nil
+}
+
+// CurrentSystem returns the composed system prompt, re-reading the files first
+// if any changed on disk since they were last read.
+//
+// The agent keeps notes under notes/ that are part of its own prompt. Without
+// this, what it wrote down would apply only after the next restart — which is
+// the difference between a coach that remembers and one that takes minutes.
+// A file that cannot be re-read keeps the last good prompt and reports why.
+func (p *Profile) CurrentSystem() (system string, refreshed bool, err error) {
+	if p.sys == nil {
+		// Not loaded from disk (a test-built profile): nothing to re-read.
+		return p.System, false, nil
+	}
+	p.sys.mu.Lock()
+	defer p.sys.mu.Unlock()
+	if !p.systemChanged() {
+		return p.System, false, nil
+	}
+	soul, system, stamps, err := composeSystem(p.Dir, p.Name, p.Config.SystemFiles)
+	if err != nil {
+		return p.System, false, err
+	}
+	p.Soul, p.System, p.sys.stamps = soul, system, stamps
+	return p.System, true, nil
+}
+
+func (p *Profile) systemChanged() bool {
+	for _, s := range p.sys.stamps {
+		if s.path == "" {
+			if _, err := os.Stat(filepath.Join(p.Dir, filepath.Clean(s.name))); err == nil {
+				return true
+			}
+			continue
+		}
+		info, err := os.Stat(s.path)
+		if err != nil || !info.ModTime().Equal(s.modTime) || info.Size() != s.size {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Profile) validate() error {
 	if p.Config.Timezone == "" {
 		return fmt.Errorf("timezone is required")
+	}
+	if p.HasToolset("git") && (p.Config.Git.APIEnv == "" || p.Config.Git.TokenEnv == "") {
+		return fmt.Errorf("git toolset needs a [git] table with api_env and token_env")
 	}
 	if _, err := time.LoadLocation(p.Config.Timezone); err != nil {
 		return fmt.Errorf("unknown timezone %q: %w", p.Config.Timezone, err)
