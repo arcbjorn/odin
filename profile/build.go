@@ -42,6 +42,8 @@ type Runtime struct {
 	Store    *tools.SQLite
 	Skills   *tools.Skills
 	Location *time.Location
+
+	log *slog.Logger
 }
 
 // Close releases resources held by the runtime.
@@ -80,7 +82,7 @@ func Build(p *Profile, log *slog.Logger) (*Runtime, error) {
 		return nil, err
 	}
 
-	rt := &Runtime{Profile: p, Provider: provider, Tools: agent.NewRegistry(), Location: location}
+	rt := &Runtime{Profile: p, Provider: provider, Tools: agent.NewRegistry(), Location: location, log: log}
 	rt.Router = model.NewRouter(provider)
 	rt.Switcher, err = NewSwitcher(p, rt.Router, tokens, log)
 	if err != nil {
@@ -194,6 +196,20 @@ func Build(p *Profile, log *slog.Logger) (*Runtime, error) {
 		}
 	}
 
+	if p.HasToolset("git") {
+		git, err := buildGit(p, location)
+		if err != nil {
+			rt.Close()
+			return nil, err
+		}
+		for _, t := range git.Tools() {
+			if err := rt.Tools.Register(t); err != nil {
+				rt.Close()
+				return nil, err
+			}
+		}
+	}
+
 	if p.HasToolset("shell") {
 		// A read-only ops primitive whose safety is the OS user it runs as, not
 		// application logic. See tools.Shell. Enable it only for a profile whose
@@ -209,13 +225,16 @@ func Build(p *Profile, log *slog.Logger) (*Runtime, error) {
 	// turns get the router, so /model moves the conversation without ever
 	// moving the schedule.
 	loopCfg := agent.Config{
-		Provider:  provider,
-		Tools:     rt.Tools,
-		Logger:    log,
-		System:    rt.System(),
-		MaxTurns:  p.Config.MaxTurns,
-		MaxTokens: p.Config.MaxTokens,
-		Effort:    p.Config.Effort,
+		Provider: provider,
+		Tools:    rt.Tools,
+		Logger:   log,
+		System:   rt.System(),
+		// Re-read per run, so a note the agent wrote to its own prompt is in
+		// force on the next turn rather than after the next restart.
+		SystemFunc: rt.System,
+		MaxTurns:   p.Config.MaxTurns,
+		MaxTokens:  p.Config.MaxTokens,
+		Effort:     p.Config.Effort,
 		// The profile's zone, not the host's: the box runs on UTC and the user
 		// does not. Both loops get it, so a scheduled job knows the hour it
 		// fired at exactly as a chat turn knows the hour it was sent.
@@ -241,6 +260,21 @@ func Build(p *Profile, log *slog.Logger) (*Runtime, error) {
 
 // buildWeb assembles the web toolset. Search is only wired when a backend URL
 // is configured — an absent capability beats one that always errors.
+// buildGit resolves the [git] table. Both values are env var names; an unset
+// variable refuses the profile at build rather than failing the first brief.
+func buildGit(p *Profile, location *time.Location) (*tools.Git, error) {
+	c := p.Config.Git
+	api := os.Getenv(c.APIEnv)
+	if api == "" {
+		return nil, fmt.Errorf("git: env var %s is unset or empty", c.APIEnv)
+	}
+	token := os.Getenv(c.TokenEnv)
+	if token == "" {
+		return nil, fmt.Errorf("git: env var %s is unset or empty", c.TokenEnv)
+	}
+	return tools.NewGit(tools.GitConfig{BaseURL: api, Token: token, Location: location})
+}
+
 func buildWeb(p *Profile, log *slog.Logger) (*tools.Web, error) {
 	cfg := tools.WebConfig{ReaderURL: p.Config.Web.ReaderURL}
 
@@ -308,8 +342,14 @@ func buildToolRegs(p *Profile) ([]*tools.ToolReg, error) {
 // the whole prefix is re-billed at full rate every call. Nothing volatile —
 // no timestamps, no per-request IDs — belongs here.
 func (r *Runtime) System() string {
+	system, refreshed, err := r.Profile.CurrentSystem()
+	if err != nil {
+		r.log.Warn("system files could not be re-read; keeping the last good prompt", "error", err)
+	} else if refreshed {
+		r.log.Info("system prompt refreshed from disk")
+	}
 	var b strings.Builder
-	b.WriteString(r.Profile.System)
+	b.WriteString(system)
 
 	if r.Skills != nil {
 		if catalog, err := r.Skills.Catalog(); err == nil && catalog != "" {
