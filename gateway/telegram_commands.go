@@ -83,6 +83,9 @@ func (t *Telegram) clearChat(ctx context.Context, chatID int64) clearedContext {
 	var cleared clearedContext
 	if sess != nil {
 		cleared = sess.summarize(time.Now())
+		// A reset is not amnesia — and what he said in this context should
+		// not be lost either. Archive it in the background before it goes.
+		go t.archive(ctx, chatID, sess)
 	}
 
 	for _, id := range ids {
@@ -416,8 +419,10 @@ func (t *Telegram) session(chatID int64) *session {
 		return sess
 	}
 	if ok {
-		// Expired sessions are dropped to bound memory and cost.
+		// Expired sessions are dropped to bound memory and cost — after the
+		// archival turn has had its chance to write down what mattered.
 		t.log.Info("session expired, starting fresh", "chat_id", chatID)
+		go t.archive(context.Background(), chatID, sess)
 	}
 	sess = &session{lastSeen: time.Now()}
 	t.sessions[chatID] = sess
