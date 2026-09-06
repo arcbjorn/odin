@@ -226,6 +226,34 @@ func TestRejectsStackedStatements(t *testing.T) {
 	}
 }
 
+func TestSemicolonInsideLiteralIsOneStatement(t *testing.T) {
+	s := newDB(t, "UTC")
+	for _, stmt := range []string{
+		`INSERT INTO events(timestamp,type,note) VALUES ('2026-07-20 10:00','idea','Sep 12–14; free entry')`,
+		`INSERT INTO events(timestamp,type,note) VALUES ('2026-07-20 10:00','idea','it''s on; go') -- note; trailing`,
+		`INSERT INTO events(timestamp,type,note) VALUES ('2026-07-20 10:00','idea','x') /* a; b */;`,
+	} {
+		if _, err := callTool(t, s.handleExec, stmt); err != nil {
+			t.Errorf("exec rejected a single statement with a quoted semicolon: %q: %v", stmt, err)
+		}
+	}
+	out, err := callTool(t, s.handleQuery, `SELECT note FROM events WHERE note = 'Sep 12–14; free entry'`)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if !strings.Contains(out, "free entry") {
+		t.Fatalf("literal with semicolon was not stored intact:\n%s", out)
+	}
+}
+
+func TestStackedStatementAfterLiteralIsStillRejected(t *testing.T) {
+	s := newDB(t, "UTC")
+	stmt := `INSERT INTO events(timestamp,type,note) VALUES ('2026-07-20 10:00','idea','a; b'); UPDATE events SET note = 'x'`
+	if _, err := callTool(t, s.handleExec, stmt); err == nil {
+		t.Fatal("expected stacked statements to be rejected")
+	}
+}
+
 func TestZeroRowsAffectedIsReportedWithoutFailure(t *testing.T) {
 	s := newDB(t, "UTC")
 	stmt := `UPDATE daily_reviews SET day_score = 9 WHERE date = '1999-01-01'`
