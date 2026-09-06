@@ -72,6 +72,39 @@ func TestLoadJobs(t *testing.T) {
 }
 
 // A job someone bothered to declare should run unless switched off.
+func TestMaxTurnsIsOptionalPerJob(t *testing.T) {
+	manifest := `
+[[job]]
+name = "Scout"
+schedule = "0 11 * * 6"
+max_turns = 40
+
+[[job]]
+name = "Brief"
+schedule = "0 10 * * *"
+`
+	dir := writeJobs(t, manifest, map[string]string{"scout.md": "search", "brief.md": "brief"})
+	set, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	brief, _ := set.Find("Brief")
+	if brief.MaxTurns != 0 {
+		t.Fatalf("Brief should keep the profile default, got %d", brief.MaxTurns)
+	}
+	scout, _ := set.Find("Scout")
+	if scout.MaxTurns != 40 {
+		t.Fatalf("Scout max_turns = %d, want 40", scout.MaxTurns)
+	}
+
+	for _, bad := range []string{`max_turns = 0`, `max_turns = "40"`, `max_turns = -3`} {
+		dir := writeJobs(t, "[[job]]\nname = \"X\"\nschedule = \"0 1 * * *\"\n"+bad+"\n", map[string]string{"x.md": "x"})
+		if _, err := Load(dir); err == nil {
+			t.Errorf("manifest with %q should be rejected", bad)
+		}
+	}
+}
+
 func TestEnabledDefaultsTrue(t *testing.T) {
 	manifest := `
 [[job]]
