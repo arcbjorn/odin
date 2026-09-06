@@ -20,6 +20,7 @@ import (
 	"github.com/arcbjorn/odin/model"
 	"github.com/arcbjorn/odin/profile"
 	"github.com/arcbjorn/odin/sched"
+	"github.com/arcbjorn/odin/transcript"
 )
 
 // cmdInit scaffolds a new profile that loads and runs immediately.
@@ -166,7 +167,15 @@ func cmdOnce(args []string) error {
 	}
 
 	if *dryRun {
+		if agent.IsNoReply(text) {
+			fmt.Println("(NO_REPLY — nothing would be sent)")
+			return nil
+		}
 		fmt.Println(text)
+		return nil
+	}
+	if agent.IsNoReply(text) {
+		log.Info("job produced no message", "job", job.Name)
 		return nil
 	}
 
@@ -178,7 +187,7 @@ func cmdOnce(args []string) error {
 		fmt.Println(text)
 		return nil
 	}
-	return tg.Notify(ctx, rt.Profile.Config.Telegram.ChatID, text)
+	return tg.NotifyFrom(ctx, rt.Profile.Config.Telegram.ChatID, transcript.JobSource(job.Name), text)
 }
 
 // cmdAsk runs one turn from the command line — the fastest way to check a
@@ -237,9 +246,20 @@ func buildGateway(rt *profile.Runtime, log *slog.Logger) (*gateway.Telegram, err
 	for _, pc := range rt.Profile.Config.Providers {
 		chain = append(chain, pc.Name+"/"+pc.Model)
 	}
+	transcriber, err := profile.BuildTranscriber(rt.Profile)
+	if err != nil {
+		return nil, err
+	}
+	var tr gateway.Transcriber
+	if transcriber != nil {
+		tr = transcriber
+	}
 	return gateway.NewTelegram(gateway.TelegramConfig{
 		Token:        token,
 		AllowedUsers: cfg.AllowedUsers,
+		Transcript:   rt.Transcript,
+		Transcriber:  tr,
+		Location:     rt.Location,
 		// Chat, not Loop: interactive turns go through the router so /model
 		// can redirect them. Scheduled jobs keep using rt.Loop.
 		Agent:       loopAgent{rt.Chat},
@@ -306,10 +326,11 @@ func buildScheduler(rt *profile.Runtime, tg *gateway.Telegram, log *slog.Logger)
 			if err != nil {
 				return err
 			}
-			if strings.TrimSpace(text) == "" {
+			if agent.IsNoReply(text) {
 				// A job that decided there was nothing to say is a success, not
-				// a failure — a conditional job that finds no work to report
-				// should stay silent rather than send an empty message.
+				// a failure. It says so with NO_REPLY (or nothing at all): a
+				// fixed token is what a model reliably produces when asked for
+				// silence, where "output nothing" invites narration.
 				log.Info("job produced no message", "job", job.Name)
 				return nil
 			}
@@ -317,7 +338,7 @@ func buildScheduler(rt *profile.Runtime, tg *gateway.Telegram, log *slog.Logger)
 				log.Info("job output (no gateway)", "job", job.Name, "text", text)
 				return nil
 			}
-			return tg.Notify(ctx, chatID, text)
+			return tg.NotifyFrom(ctx, chatID, transcript.JobSource(job.Name), text)
 		},
 	})
 }
