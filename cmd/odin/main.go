@@ -34,6 +34,8 @@ func run() error {
 		return cmdRun(args)
 	case "once":
 		return cmdOnce(args)
+	case "transcript":
+		return cmdTranscript(args)
 	case "ask":
 		return cmdAsk(args)
 	case "status":
@@ -81,6 +83,7 @@ func usage() {
   odin timezone --profile NAME [get|set ZONE|reset]
   odin backup  --profile NAME [--keep N]
   odin restore --profile NAME --from FILE
+  odin transcript --profile NAME [--since 7d] [--search WORDS] [--limit N]
 
 Common flags:
   --root DIR    profile root (default $ODIN_ROOT, else current directory)
