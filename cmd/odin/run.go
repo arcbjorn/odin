@@ -334,7 +334,7 @@ func runJob(ctx context.Context, rt *profile.Runtime, job sched.Job) (string, er
 		return "", err
 	}
 
-	res, err := rt.Loop.Run(ctx, []model.Message{{Role: model.RoleUser, Content: prompt}})
+	res, err := rt.Loop.WithMaxTurns(job.MaxTurns).Run(ctx, []model.Message{{Role: model.RoleUser, Content: prompt}})
 	if err != nil {
 		if res != nil && res.Text != "" {
 			return res.Text, err
