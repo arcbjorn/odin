@@ -42,7 +42,7 @@ func parseConfig(src string) (Config, error) {
 		if strings.HasPrefix(line, "[") {
 			section = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "["), "]"))
 			switch section {
-			case "telegram", "agent", "web", "database":
+			case "telegram", "agent", "web", "database", "git":
 			default:
 				return cfg, fmt.Errorf("line %d: unknown table [%s]", lineNo, section)
 			}
@@ -135,6 +135,24 @@ func assign(cfg *Config, section, key, value string, lineNo int) error {
 			cfg.Web.SearchURL = s
 		default:
 			return fmt.Errorf("line %d: unknown key %q in [web]", lineNo, key)
+		}
+
+	case "git":
+		switch key {
+		case "api_env":
+			s, err := parseString(value)
+			if err != nil {
+				return fmt.Errorf("line %d: api_env: %w", lineNo, err)
+			}
+			cfg.Git.APIEnv = s
+		case "token_env":
+			s, err := parseString(value)
+			if err != nil {
+				return fmt.Errorf("line %d: token_env: %w", lineNo, err)
+			}
+			cfg.Git.TokenEnv = s
+		default:
+			return fmt.Errorf("line %d: unknown key %q in [git]", lineNo, key)
 		}
 
 	case "database":
