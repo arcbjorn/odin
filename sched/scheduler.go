@@ -33,6 +33,12 @@ type Job struct {
 
 	// Enabled allows a job to be switched off without deleting its history.
 	Enabled bool
+
+	// MaxTurns overrides the profile's turn budget for this job. Zero keeps
+	// the profile default. A scout that searches, fetches, and upserts needs
+	// more turns than a chat reply, and raising the profile-wide limit would
+	// hand that budget to every interactive turn as well.
+	MaxTurns int
 }
 
 // Runner executes a job. Returning an error marks the run failed; the
