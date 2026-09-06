@@ -2,7 +2,7 @@
 #   systemctl enable --now odin@personal
 #
 # Deployment is a copy, not an install:
-#   GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o odin ./cmd/odin
+#   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o odin ./cmd/odin
 #   scp odin server:/usr/local/bin/odin
 #
 # The binary is static, so there is no venv to own, no interpreter to match,
