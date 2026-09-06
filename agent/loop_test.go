@@ -498,3 +498,30 @@ func TestNoClockLeavesTheMessageUntouched(t *testing.T) {
 		t.Fatalf("message altered without a clock: %q", got)
 	}
 }
+
+func TestSystemFuncIsConsultedPerRun(t *testing.T) {
+	provider := &scriptedProvider{responses: []*model.Response{textResponse("ok")}}
+	current := "first"
+	loop := quietLoop(t, Config{
+		Provider:   provider,
+		System:     "static",
+		SystemFunc: func() string { return current },
+	})
+	if _, err := loop.Run(context.Background(), []model.Message{{Role: model.RoleUser, Content: "hi"}}); err != nil {
+		t.Fatal(err)
+	}
+	current = "second"
+	if _, err := loop.Run(context.Background(), []model.Message{{Role: model.RoleUser, Content: "hi"}}); err != nil {
+		t.Fatal(err)
+	}
+	if provider.requests[0].System != "first" || provider.requests[1].System != "second" {
+		t.Fatalf("system prompts seen: %q, %q", provider.requests[0].System, provider.requests[1].System)
+	}
+	current = ""
+	if _, err := loop.Run(context.Background(), []model.Message{{Role: model.RoleUser, Content: "hi"}}); err != nil {
+		t.Fatal(err)
+	}
+	if provider.requests[2].System != "static" {
+		t.Fatalf("an empty SystemFunc result should fall back to System, got %q", provider.requests[2].System)
+	}
+}
