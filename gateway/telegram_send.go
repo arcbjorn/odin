@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/arcbjorn/odin/transcript"
 )
 
 // send delivers a reply, splitting it if it exceeds Telegram's limit.
@@ -17,7 +19,7 @@ import (
 // must not lose the message can then queue exactly the remainder instead of
 // repeating chunks the user already received.
 func (t *Telegram) send(ctx context.Context, chatID int64, text string) (undelivered string, err error) {
-	return t.sendWithButtons(ctx, chatID, text, nil)
+	return t.sendAs(ctx, chatID, text, nil, transcript.SourceChat)
 }
 
 // sendWithButtons is send with the keyboard supplied rather than derived.
@@ -28,10 +30,23 @@ func (t *Telegram) send(ctx context.Context, chatID int64, text string) (undeliv
 // caller that already knows the original keyboard passes it back in. buttons
 // nil means "derive from text", which is every first attempt.
 func (t *Telegram) sendWithButtons(ctx context.Context, chatID int64, text string, buttons []byte) (undelivered string, err error) {
+	return t.sendAs(ctx, chatID, text, buttons, transcript.SourceOutbox)
+}
+
+// sendAs is sendWithButtons with the transcript source named. Recording
+// happens here, at the one choke point every outbound message passes, and
+// only once the whole text has landed: a partial delivery is queued and
+// re-sent through this same path, where it is recorded on its own.
+func (t *Telegram) sendAs(ctx context.Context, chatID int64, text string, buttons []byte, source string) (undelivered string, err error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return "", nil
 	}
+	defer func() {
+		if err == nil {
+			t.record(ctx, chatID, transcript.RoleAssistant, source, text, 0)
+		}
+	}()
 
 	if buttons == nil {
 		// Derived from the whole reply, not the final chunk: a split could put
@@ -179,6 +194,12 @@ func (t *Telegram) holdTyping(ctx context.Context, chatID int64) (stop func()) {
 // still failed: swallowing it would record the job as successful and leave the
 // watchdog with nothing to alert on, which is the exact silence it exists for.
 func (t *Telegram) Notify(ctx context.Context, chatID int64, text string) error {
+	return t.NotifyFrom(ctx, chatID, "job", text)
+}
+
+// NotifyFrom is Notify with the sender named for the transcript, e.g.
+// "job:Morning brief", so a search can tell a brief from a chat reply.
+func (t *Telegram) NotifyFrom(ctx context.Context, chatID int64, source, text string) error {
 	if !t.allowed[chatID] {
 		// chat_id and user_id match for direct messages; a mismatch means a
 		// misconfigured job target. Never queue it: no retry fixes a message
@@ -190,7 +211,7 @@ func (t *Telegram) Notify(ctx context.Context, chatID int64, text string) error 
 	// its own rarely still holds the numbered list.
 	buttons := verdictButtons(text)
 
-	undelivered, err := t.sendWithButtons(ctx, chatID, text, buttons)
+	undelivered, err := t.sendAs(ctx, chatID, text, buttons, source)
 	if err == nil {
 		return nil
 	}
