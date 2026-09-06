@@ -42,7 +42,7 @@ func parseConfig(src string) (Config, error) {
 		if strings.HasPrefix(line, "[") {
 			section = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "["), "]"))
 			switch section {
-			case "telegram", "agent", "web", "database", "git":
+			case "telegram", "agent", "web", "database", "git", "transcribe":
 			default:
 				return cfg, fmt.Errorf("line %d: unknown table [%s]", lineNo, section)
 			}
@@ -153,6 +153,30 @@ func assign(cfg *Config, section, key, value string, lineNo int) error {
 			cfg.Git.TokenEnv = s
 		default:
 			return fmt.Errorf("line %d: unknown key %q in [git]", lineNo, key)
+		}
+
+	case "transcribe":
+		switch key {
+		case "url":
+			s, err := parseString(value)
+			if err != nil {
+				return fmt.Errorf("line %d: url: %w", lineNo, err)
+			}
+			cfg.Transcribe.URL = s
+		case "api_key_env":
+			s, err := parseString(value)
+			if err != nil {
+				return fmt.Errorf("line %d: api_key_env: %w", lineNo, err)
+			}
+			cfg.Transcribe.APIKeyEnv = s
+		case "model":
+			s, err := parseString(value)
+			if err != nil {
+				return fmt.Errorf("line %d: model: %w", lineNo, err)
+			}
+			cfg.Transcribe.Model = s
+		default:
+			return fmt.Errorf("line %d: unknown key %q in [transcribe]", lineNo, key)
 		}
 
 	case "database":
