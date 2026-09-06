@@ -37,7 +37,7 @@ git clone https://github.com/arcbjorn/odin && cd odin && go build ./cmd/odin
 Cross-compile for a server:
 
 ```sh
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o odin ./cmd/odin
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o odin ./cmd/odin
 scp odin server:/usr/local/bin/
 ```
 
@@ -120,6 +120,22 @@ name = "health"                             # tools: health_tools, health_tool
 url = "https://backend.example.com/v1/tools"
 token_env = "HEALTH_SERVICE_TOKEN"
 ```
+
+The `git` toolset reads commit history through an
+[agentic-git](https://github.com/arcbjorn/agentic-git) JSON API — `git_activity`
+(every readable repository since a date, grouped, in the profile's zone) and
+`git_log`. Both values name environment variables; the token's scope is the
+whole boundary:
+
+```toml
+[git]
+api_env = "AGENTIC_GIT_API"                 # e.g. http://100.64.0.1:2224
+token_env = "AGENTIC_GIT_TOKEN"
+```
+
+A system file under `notes/` is the agent's own memory: it may be absent or
+empty, and every system file is re-read when it changes on disk, so what the
+agent writes to it is in force on the next turn rather than after a restart.
 
 **Credentials:** a provider names either `api_key_env` (an environment
 variable, injected by systemd from a `0600` `EnvironmentFile`) or
