@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/arcbjorn/odin/model"
+	"github.com/arcbjorn/odin/transcript"
 )
 
 const telegramAPI = "https://api.telegram.org"
@@ -67,6 +68,14 @@ type Telegram struct {
 
 	// keptSummary names what survives a /new, for the reset report.
 	keptSummary string
+
+	// transcript records every message in and out. Nil records nothing.
+	transcript *transcript.Store
+	// transcriber turns voice notes into text. Nil means voice notes get a
+	// one-line "not wired" reply rather than silence.
+	transcriber Transcriber
+	// loc is the user's zone, for the dates a restored session is stamped with.
+	loc *time.Location
 
 	mu       sync.Mutex
 	sessions map[int64]*session
@@ -146,6 +155,23 @@ type TelegramConfig struct {
 	// The gateway cannot know this itself; it is built from the profile's
 	// enabled toolsets. Empty falls back to a generic phrase.
 	KeptSummary string
+
+	// Transcript, when set, records every inbound and outbound message and
+	// lets a restarted gateway restore each chat's recent conversation.
+	Transcript *transcript.Store
+
+	// Transcriber, when set, turns voice notes into text that enters the
+	// conversation as the user's own words, marked as machine-transcribed.
+	Transcriber Transcriber
+
+	// Location is the user's zone. Defaults to local time.
+	Location *time.Location
+}
+
+// Transcriber turns an audio clip into text. Declared here so the gateway
+// stays testable without a provider; model.Transcriber satisfies it.
+type Transcriber interface {
+	Transcribe(ctx context.Context, audio []byte, filename string) (string, error)
 }
 
 // ModelSwitcher is the gateway's view of the runtime's model selection.
@@ -199,6 +225,10 @@ func NewTelegram(cfg TelegramConfig) (*Telegram, error) {
 	for _, id := range cfg.AllowedUsers {
 		allowed[id] = true
 	}
+	loc := cfg.Location
+	if loc == nil {
+		loc = time.Local
+	}
 
 	return &Telegram{
 		token:       cfg.Token,
@@ -212,6 +242,9 @@ func NewTelegram(cfg TelegramConfig) (*Telegram, error) {
 		switcher:    cfg.Switcher,
 		outbox:      newOutbox(cfg.OutboxPath, cfg.Logger),
 		keptSummary: cfg.KeptSummary,
+		transcript:  cfg.Transcript,
+		transcriber: cfg.Transcriber,
+		loc:         loc,
 		sessions:    make(map[int64]*session),
 		deletable:   make(map[int64][]int64),
 		// Slightly longer than the poll timeout so the request itself does not
@@ -233,6 +266,12 @@ type update struct {
 		} `json:"chat"`
 		Text string `json:"text"`
 		Date int64  `json:"date"`
+		// Voice is a Telegram voice note (OGG/Opus). Only the file id and
+		// length are needed; the bytes are fetched on demand.
+		Voice *struct {
+			FileID   string `json:"file_id"`
+			Duration int    `json:"duration"`
+		} `json:"voice"`
 	} `json:"message"`
 
 	// CallbackQuery is a tap on an inline button. Same allowlist and same
@@ -288,6 +327,7 @@ func (t *Telegram) Run(ctx context.Context) error {
 	if err := t.syncCommands(ctx); err != nil {
 		t.log.Warn("could not sync command menu", "error", err)
 	}
+	t.restoreSessions(ctx)
 
 	backoff := time.Second
 	for {
@@ -325,6 +365,11 @@ func (t *Telegram) Run(ctx context.Context) error {
 		// reachable, so it needs no timer of its own — and a queue that is
 		// empty, which is the normal case, costs nothing here.
 		t.outbox.flush(ctx, t.sendWithButtons, time.Now())
+
+		// Archive conversations that went quiet, on the same beat. Done here
+		// rather than on the next message so the archival turn runs while
+		// the context is still fresh, not days later when he next writes.
+		t.sweepExpired(ctx)
 	}
 }
 
@@ -371,8 +416,8 @@ func (t *Telegram) handle(ctx context.Context, u update) {
 	if msg == nil || msg.From == nil || msg.Chat == nil {
 		return
 	}
-	if strings.TrimSpace(msg.Text) == "" {
-		return // non-text: photos, stickers, voice
+	if strings.TrimSpace(msg.Text) == "" && msg.Voice == nil {
+		return // non-text: photos, stickers, documents
 	}
 
 	// The allowlist is enforced here, before the agent or the database is
@@ -387,7 +432,45 @@ func (t *Telegram) handle(ctx context.Context, u update) {
 	// Track the incoming message so /new can delete it along with the rest.
 	t.track(msg.Chat.ID, msg.MessageID)
 
+	if msg.Voice != nil {
+		go t.respondVoice(ctx, msg.Chat.ID, msg.MessageID, msg.Voice.FileID, msg.Voice.Duration)
+		return
+	}
+	t.record(ctx, msg.Chat.ID, transcript.RoleUser, transcript.SourceChat, msg.Text, msg.MessageID)
 	go t.respond(ctx, msg.Chat.ID, msg.Text)
+}
+
+// respondVoice fetches a voice note, transcribes it, and runs the transcript
+// as an ordinary turn. The text reaches the agent framed as machine-made:
+// his words, but not verbatim, so a garbled number is questioned rather
+// than logged.
+func (t *Telegram) respondVoice(ctx context.Context, chatID, messageID int64, fileID string, seconds int) {
+	if t.transcriber == nil {
+		t.reply(ctx, chatID, "Voice notes aren't wired to a transcriber yet — text for now.")
+		return
+	}
+	stopTyping := t.holdTyping(ctx, chatID)
+	audio, err := t.downloadFile(ctx, fileID)
+	if err != nil {
+		stopTyping()
+		t.log.Error("voice note download failed", "chat_id", chatID, "error", err)
+		t.reply(ctx, chatID, "Couldn't fetch that voice note.")
+		return
+	}
+	text, err := t.transcriber.Transcribe(ctx, audio, "voice.ogg")
+	stopTyping()
+	if err != nil {
+		t.log.Error("voice note transcription failed", "chat_id", chatID, "error", err)
+		t.reply(ctx, chatID, "Couldn't transcribe that voice note.")
+		return
+	}
+	if strings.TrimSpace(text) == "" {
+		t.reply(ctx, chatID, "The voice note came back empty.")
+		return
+	}
+	t.record(ctx, chatID, transcript.RoleUser, transcript.SourceVoice, text, messageID)
+	framed := fmt.Sprintf("[voice note, %ds, machine-transcribed — his words, not verbatim; confirm any number before storing it]\n%s", seconds, text)
+	t.respond(ctx, chatID, framed)
 }
 
 // handleCallback turns a button tap into an ordinary turn.
@@ -420,6 +503,7 @@ func (t *Telegram) handleCallback(ctx context.Context, u update) {
 	// lands, and the agent turn below can take tens of seconds.
 	t.answerCallback(ctx, cb.ID)
 
+	t.record(ctx, cb.Message.Chat.ID, transcript.RoleUser, transcript.SourceButton, text, 0)
 	go t.respond(ctx, cb.Message.Chat.ID, text)
 }
 
