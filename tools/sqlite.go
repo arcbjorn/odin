@@ -283,12 +283,72 @@ func renderCell(v any) string {
 
 // checkSingleStatement rejects stacked statements. Not a sandbox — the model
 // is trusted — but it keeps one tool call to one intelligible action.
+//
+// Only a semicolon that separates statements counts. One inside a string
+// literal, a quoted identifier, or a comment is data: the scout stores scraped
+// prose ("Sep 12–14; free entry") and a naive scan rejected every such upsert
+// with an error that told the model it had stacked statements when it had
+// not, so it retried the same statement until the guardrail tripped.
 func checkSingleStatement(stmt string) error {
-	trimmed := strings.TrimRight(stmt, "; \t\n")
+	trimmed := strings.TrimRight(stripLiteralsAndComments(stmt), "; \t\n")
 	if strings.Contains(trimmed, ";") {
 		return fmt.Errorf("send one statement per call")
 	}
 	return nil
+}
+
+// stripLiteralsAndComments blanks out string literals, quoted identifiers,
+// and comments so that structural characters can be inspected. Quoted regions
+// are replaced by a single space, so the result is not valid SQL — it is only
+// for inspection.
+func stripLiteralsAndComments(stmt string) string {
+	var b strings.Builder
+	b.Grow(len(stmt))
+	for i := 0; i < len(stmt); {
+		c := stmt[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			// SQLite escapes a quote inside a literal by doubling it, so a
+			// doubled quote continues the literal rather than closing it.
+			j := i + 1
+			for j < len(stmt) {
+				if stmt[j] == c {
+					if j+1 < len(stmt) && stmt[j+1] == c {
+						j += 2
+						continue
+					}
+					break
+				}
+				j++
+			}
+			b.WriteByte(' ')
+			i = j + 1
+		case c == '[':
+			j := strings.IndexByte(stmt[i+1:], ']')
+			if j < 0 {
+				return b.String()
+			}
+			b.WriteByte(' ')
+			i += j + 2
+		case c == '-' && i+1 < len(stmt) && stmt[i+1] == '-':
+			j := strings.IndexByte(stmt[i:], '\n')
+			if j < 0 {
+				return b.String()
+			}
+			i += j
+		case c == '/' && i+1 < len(stmt) && stmt[i+1] == '*':
+			j := strings.Index(stmt[i+2:], "*/")
+			if j < 0 {
+				return b.String()
+			}
+			b.WriteByte(' ')
+			i += j + 4
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
 }
 
 func isReadOnly(stmt string) bool {
