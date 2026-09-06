@@ -78,9 +78,11 @@ type Config struct {
 	Telegram TelegramConfig
 	Web      WebConfig
 	// Git configures the git toolset; required when "git" is in Toolsets.
-	Git      GitConfig
-	Database DatabaseConfig
-	ToolRegs []ToolRegConfig
+	Git GitConfig
+	// Transcribe, when its URL is set, turns Telegram voice notes into text.
+	Transcribe TranscribeConfig
+	Database   DatabaseConfig
+	ToolRegs   []ToolRegConfig
 }
 
 // DatabaseConfig defines generic write boundaries. Domain behavior belongs in
@@ -130,6 +132,15 @@ type GitConfig struct {
 	// TokenEnv names the env var holding the bearer token whose scope is the
 	// whole security boundary: a repository it was not granted does not exist.
 	TokenEnv string
+}
+
+// TranscribeConfig points voice-note transcription at an OpenAI-compatible
+// /audio/transcriptions endpoint (OpenAI, Groq, a local whisper server).
+// Empty URL means voice notes are answered with a one-line "not wired".
+type TranscribeConfig struct {
+	URL       string
+	APIKeyEnv string
+	Model     string
 }
 
 // ProviderConfig is one entry in the fallback chain.
@@ -208,6 +219,7 @@ var knownToolsets = map[string]bool{
 	"shell":   true, // ops shell; confine its service user and credentials
 	"toolreg": true, // remote typed tool registries ([[toolreg]] tables)
 	"git":     true, // commit history through an agentic-git API ([git] table)
+	"recall":  true, // full-text search over the gateway transcript
 }
 
 // Load reads and validates the profile named by name under root.
@@ -382,6 +394,9 @@ func (p *Profile) validate() error {
 	}
 	if p.HasToolset("git") && (p.Config.Git.APIEnv == "" || p.Config.Git.TokenEnv == "") {
 		return fmt.Errorf("git toolset needs a [git] table with api_env and token_env")
+	}
+	if p.Config.Transcribe.URL != "" && p.Config.Transcribe.Model == "" {
+		return fmt.Errorf("[transcribe] needs a model")
 	}
 	if _, err := time.LoadLocation(p.Config.Timezone); err != nil {
 		return fmt.Errorf("unknown timezone %q: %w", p.Config.Timezone, err)
