@@ -42,6 +42,9 @@ type Config struct {
 	// System is the stable prompt prefix (SOUL + skills). Kept byte-identical
 	// across turns so the provider's prompt cache hits.
 	System string
+	// SystemFunc, when set, supplies the system prompt for each Run in place
+	// of System, so a prompt assembled from files can follow the files.
+	SystemFunc func() string
 
 	// Clock reports the current time in the profile's timezone. When set, Run
 	// stamps the incoming message with it — see stampLocalTime. Nil leaves the
@@ -89,6 +92,18 @@ func New(cfg Config) (*Loop, error) {
 	return &Loop{cfg: cfg, log: cfg.Logger}, nil
 }
 
+// WithMaxTurns returns a copy of the loop with a different turn budget. The
+// provider, tools, and guardrail limits are shared; only the budget changes.
+// Non-positive n returns the loop itself.
+func (l *Loop) WithMaxTurns(n int) *Loop {
+	if n <= 0 {
+		return l
+	}
+	cfg := l.cfg
+	cfg.MaxTurns = n
+	return &Loop{cfg: cfg, log: l.log}
+}
+
 // Result is the outcome of one Run.
 type Result struct {
 	Text      string
@@ -113,6 +128,13 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 	}
 	defs := l.cfg.Tools.Defs()
 	guard := newGuardrail(l.cfg.ExactFailureLimit, l.cfg.ToolFailureLimit)
+	// Resolved once per run: every turn of one conversation sees one prompt.
+	system := l.cfg.System
+	if l.cfg.SystemFunc != nil {
+		if s := l.cfg.SystemFunc(); s != "" {
+			system = s
+		}
+	}
 
 	result := &Result{}
 
@@ -120,7 +142,7 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 		result.Turns = turn
 
 		resp, err := l.cfg.Provider.Complete(ctx, model.Request{
-			System:    l.cfg.System,
+			System:    system,
 			Messages:  messages,
 			Tools:     defs,
 			MaxTokens: l.cfg.MaxTokens,
