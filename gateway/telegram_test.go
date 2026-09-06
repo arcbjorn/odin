@@ -68,6 +68,8 @@ type fakeTelegram struct {
 	// a partially delivered multi-chunk message is reproduced.
 	failSends       bool
 	sendsBeforeFail int
+	// fileBody is what the file endpoint serves for any getFile path.
+	fileBody string
 }
 
 // shouldFailSend reports whether this send is the one that fails, counting
@@ -156,6 +158,15 @@ func (f *fakeTelegram) server(t *testing.T) *httptest.Server {
 			f.mu.Lock()
 			f.chatActions++
 			f.mu.Unlock()
+		case strings.HasSuffix(r.URL.Path, "/getFile"):
+			io.WriteString(w, `{"ok":true,"result":{"file_id":"abc","file_path":"voice/file_4.oga"}}`)
+			return
+		case strings.Contains(r.URL.Path, "/file/bot"):
+			f.mu.Lock()
+			body := f.fileBody
+			f.mu.Unlock()
+			io.WriteString(w, body)
+			return
 		}
 		io.WriteString(w, `{"ok":true,"result":[]}`)
 	}))
@@ -459,14 +470,32 @@ func TestNewCommandClearsHistory(t *testing.T) {
 		t.Fatalf("clear did not say what it kept: %q", msgs[1])
 	}
 
+	// /new itself never reaches the agent as a message. It does trigger the
+	// silent archival turn on the dropped context (its last message is the
+	// archive prompt), and the next real turn starts clean.
+	waitUntil(t, "archival turn", func() bool { return agent.callCount() == 3 })
 	agent.mu.Lock()
 	defer agent.mu.Unlock()
-	// /new must not reach the agent, and the next turn starts clean.
-	if len(agent.calls) != 2 {
-		t.Fatalf("expected 2 agent calls, got %d", len(agent.calls))
+	var fresh, archival int
+	for _, call := range agent.calls[1:] {
+		last := call[len(call)-1].Content
+		switch {
+		case strings.Contains(last, "being archived"):
+			archival++
+			if call[0].Content != "remember this" {
+				t.Fatalf("archival turn should carry the dropped context: %+v", call)
+			}
+		case last == "fresh start":
+			fresh++
+			if len(call) != 1 {
+				t.Fatalf("history survived reset: %+v", call)
+			}
+		default:
+			t.Fatalf("unexpected agent call: %+v", call)
+		}
 	}
-	if len(agent.calls[1]) != 1 {
-		t.Fatalf("history survived reset: %+v", agent.calls[1])
+	if fresh != 1 || archival != 1 {
+		t.Fatalf("expected one fresh turn and one archival turn, got %d and %d", fresh, archival)
 	}
 	// The prior reply was tracked and must have been deleted to clear the chat.
 	if len(fake.deletedIDs()) == 0 {
