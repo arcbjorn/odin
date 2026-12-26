@@ -54,7 +54,8 @@ jobs:
           }
           run validate --profile one
           run backup --profile one
-          test -n "$(ls data/backups)"
+          # The folder belongs to the user in the container, and only that one may look.
+          test -n "$(sudo ls data/backups)"
       - uses: docker/login-action@v3
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         with:
