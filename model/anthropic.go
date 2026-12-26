@@ -28,6 +28,7 @@ type Anthropic struct {
 	bearer        bool
 	oauthIdentity bool
 	userAgent     string
+	sessionHeader string
 	dropThinking  bool
 	effort        effortState
 }
@@ -45,6 +46,8 @@ type AnthropicConfig struct {
 	// Pro/Max subscription traffic.
 	OAuthIdentity bool
 	UserAgent     string
+	// SessionHeader names the header for Request.SessionID. Empty sends none.
+	SessionHeader string
 	// Effort overrides the profile-wide reasoning level for this provider.
 	Effort string
 	// DropThinking omits Anthropic's adaptive-thinking fields for compatible
@@ -77,6 +80,7 @@ func NewAnthropic(cfg AnthropicConfig) *Anthropic {
 		bearer:        cfg.Bearer,
 		oauthIdentity: cfg.OAuthIdentity,
 		userAgent:     cfg.UserAgent,
+		sessionHeader: cfg.SessionHeader,
 		dropThinking:  cfg.DropThinking,
 		effort:        newEffortState(cfg.Provider, cfg.Effort, cfg.DropThinking, cfg.Logger),
 		http:          &http.Client{Timeout: timeout},
@@ -250,9 +254,12 @@ func (a *Anthropic) complete(ctx context.Context, req Request) (*Response, error
 		if a.oauthIdentity {
 			httpReq.Header.Set("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
 			httpReq.Header.Set("x-app", "cli")
-			if a.userAgent != "" {
-				httpReq.Header.Set("User-Agent", a.userAgent)
-			}
+		}
+		if a.userAgent != "" {
+			httpReq.Header.Set("User-Agent", a.userAgent)
+		}
+		if a.sessionHeader != "" {
+			httpReq.Header.Set(a.sessionHeader, sessionOf(req))
 		}
 		return httpReq, nil
 	})
