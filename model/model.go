@@ -80,6 +80,9 @@ type Request struct {
 	// Effort is a portable reasoning hint: "low" | "medium" | "high".
 	// Transports map it to whatever the provider actually accepts, or drop it.
 	Effort string
+	// SessionID is the same for all requests of one conversation and says nothing
+	// about it. Only a provider that asks for one gets it.
+	SessionID string
 }
 
 // Response is one inference result, normalized across providers.
