@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/arcbjorn/odin/profile"
 	"github.com/arcbjorn/odin/tools"
 )
 
@@ -27,14 +26,14 @@ func cmdBackup(args []string) error {
 		return err
 	}
 
-	p, err := profile.Load(common.root, common.profile)
+	p, err := common.openProfile()
 	if err != nil {
 		return err
 	}
 
 	backupDir := *dir
 	if backupDir == "" {
-		backupDir = filepath.Join(p.Dir, "backups")
+		backupDir = filepath.Join(p.DataDir, "backups")
 	}
 
 	path, err := tools.Backup(p.DBPath, backupDir, *keep)
@@ -61,14 +60,14 @@ func cmdRestore(args []string) error {
 		return errors.New("--from is required (a backup file, or \"latest\")")
 	}
 
-	p, err := profile.Load(common.root, common.profile)
+	p, err := common.openProfile()
 	if err != nil {
 		return err
 	}
 
 	source := *from
 	if source == "latest" {
-		backups, err := tools.ListBackups(filepath.Join(p.Dir, "backups"))
+		backups, err := tools.ListBackups(filepath.Join(p.DataDir, "backups"))
 		if err != nil {
 			return err
 		}
