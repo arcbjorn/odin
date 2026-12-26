@@ -343,6 +343,27 @@ timer or a cron line:
 
 Healthy is silent — it only speaks when something is wrong.
 
+### In a container
+
+`ghcr.io/arcbjorn/odin` is the static binary, CA certificates and time zones,
+and nothing else: no shell, no package manager. It runs as uid 65532 with a
+read-only root and no capabilities.
+
+```bash
+docker run --read-only --tmpfs /tmp --cap-drop ALL \
+  -v ./config:/etc/odin:ro -v odin:/data --env-file personal.env \
+  ghcr.io/arcbjorn/odin run --profile personal
+```
+
+- `/etc/odin/profiles/NAME` is the profile, read-only: `config.toml`, the system
+  files, `skills/`, `jobs/`, `migrations/`.
+- `/data` is everything the agent writes: `db.sqlite`, `notes/`, `auth/`,
+  `state/`, `backups/`. Outside of a container `--data` or `ODIN_DATA` does the
+  same. It must hold a `db.sqlite` already. Without one Odin does not start,
+  so a volume that was not mounted does not look like a new agent.
+- **Never two at once.** Telegram gives each message to one poller only, and the
+  database has one writer.
+
 ## Prior art
 
 Odin is inspired by [OpenClaw](https://github.com/openclaw/openclaw) and
