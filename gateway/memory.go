@@ -174,11 +174,11 @@ func (t *Telegram) downloadFile(ctx context.Context, fileID string) ([]byte, err
 	// Files live under /file/bot<token>/<path>, beside the method endpoint.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.baseURL+"/file/bot"+t.token+"/"+f.FilePath, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("file download: %w", withoutURL(err))
 	}
 	resp, err := t.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("file download: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
