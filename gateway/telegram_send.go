@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -227,13 +228,13 @@ func (t *Telegram) call(ctx context.Context, method string, params url.Values) (
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint,
 		strings.NewReader(params.Encode()))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("telegram %s: %w", method, withoutURL(err))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, err := t.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("telegram %s: %w", method, withoutURL(err))
 	}
 	defer resp.Body.Close()
 
@@ -252,6 +253,17 @@ func (t *Telegram) call(ctx context.Context, method string, params url.Values) (
 		return nil, fmt.Errorf("telegram %s failed: %s", method, parsed.Description)
 	}
 	return parsed.Result, nil
+}
+
+// withoutURL drops the address that net/http puts into its errors. Telegram's
+// addresses carry the bot token, and errors get logged. The cause stays, so
+// errors.Is still finds a cancelled context or a timeout.
+func withoutURL(err error) error {
+	var failed *url.Error
+	if errors.As(err, &failed) {
+		return failed.Err
+	}
+	return err
 }
 
 // splitMessage breaks text into chunks under limit runes, preferring paragraph
