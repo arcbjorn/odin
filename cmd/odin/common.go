@@ -15,6 +15,7 @@ import (
 // commonFlags are shared by every subcommand.
 type commonFlags struct {
 	root    string
+	data    string
 	profile string
 	verbose bool
 }
@@ -22,6 +23,7 @@ type commonFlags struct {
 func bindCommon(fs *flag.FlagSet) *commonFlags {
 	c := &commonFlags{}
 	fs.StringVar(&c.root, "root", os.Getenv("ODIN_ROOT"), "profile root directory")
+	fs.StringVar(&c.data, "data", os.Getenv("ODIN_DATA"), "directory for what the agent writes (default: the profile's own)")
 	fs.StringVar(&c.profile, "profile", os.Getenv("ODIN_PROFILE"), "profile name")
 	fs.BoolVar(&c.verbose, "verbose", false, "debug logging")
 	return c
@@ -53,6 +55,10 @@ func (c *commonFlags) resolve() error {
 	return nil
 }
 
+func (c *commonFlags) openProfile() (*profile.Profile, error) {
+	return profile.LoadWithData(c.root, c.data, c.profile)
+}
+
 func (c *commonFlags) logger() *slog.Logger {
 	level := slog.LevelInfo
 	if c.verbose {
@@ -68,7 +74,7 @@ func (c *commonFlags) load() (*profile.Runtime, *slog.Logger, error) {
 	}
 	log := c.logger()
 
-	p, err := profile.Load(c.root, c.profile)
+	p, err := c.openProfile()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -98,7 +104,7 @@ func (c *commonFlags) loadDiagnosticProviders(name string) ([]model.Provider, fu
 	if err := c.resolve(); err != nil {
 		return nil, func() {}, err
 	}
-	p, err := profile.Load(c.root, c.profile)
+	p, err := c.openProfile()
 	if err != nil {
 		return nil, func() {}, err
 	}
