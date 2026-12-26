@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcbjorn/odin/profile"
 	"github.com/arcbjorn/odin/transcript"
 )
 
@@ -32,7 +31,7 @@ func cmdTranscript(args []string) error {
 		return err
 	}
 
-	p, err := profile.Load(common.root, common.profile)
+	p, err := common.openProfile()
 	if err != nil {
 		return err
 	}
