@@ -320,7 +320,7 @@ func buildScheduler(rt *profile.Runtime, tg *gateway.Telegram, log *slog.Logger)
 		Jobs:      defs.Jobs,
 		Location:  rt.Location,
 		Logger:    log,
-		StatePath: filepath.Join(rt.Profile.Dir, "state", "scheduler.json"),
+		StatePath: filepath.Join(rt.Profile.StateDir, "scheduler.json"),
 		Runner: func(ctx context.Context, job sched.Job) error {
 			text, err := runJob(ctx, rt, job)
 			if err != nil {
