@@ -136,6 +136,8 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 		}
 	}
 
+	// After the time stamp, which stays on the first message from here on.
+	session := model.SessionID(messages)
 	result := &Result{}
 
 	for turn := 1; turn <= l.cfg.MaxTurns; turn++ {
@@ -147,6 +149,7 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 			Tools:     defs,
 			MaxTokens: l.cfg.MaxTokens,
 			Effort:    l.cfg.Effort,
+			SessionID: session,
 		})
 		if err != nil {
 			return result, fmt.Errorf("turn %d: %w", turn, err)
