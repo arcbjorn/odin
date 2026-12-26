@@ -23,6 +23,8 @@ type OpenAI struct {
 	tokens   TokenSource
 	http     *http.Client
 	headers  map[string]string
+	// sessionHeader is the header a provider wants the conversation's id in, if any.
+	sessionHeader string
 
 	// effort resolves the reasoning hint and latches it off if the model
 	// rejects it. xAI returns HTTP 400 on grok-4, grok-4-fast, grok-3, and
@@ -41,8 +43,10 @@ type OpenAIConfig struct {
 	// Effort overrides the profile-wide reasoning level for this provider.
 	Effort  string
 	Headers map[string]string
-	Timeout time.Duration
-	Logger  *slog.Logger
+	// SessionHeader names the header for Request.SessionID. Empty sends none.
+	SessionHeader string
+	Timeout       time.Duration
+	Logger        *slog.Logger
 }
 
 // NewOpenAI builds an OpenAI-compatible provider.
@@ -66,6 +70,8 @@ func NewOpenAI(cfg OpenAIConfig) *OpenAI {
 		effort:   newEffortState(cfg.Provider, cfg.Effort, cfg.DropEffort, cfg.Logger),
 		headers:  headers,
 		http:     &http.Client{Timeout: timeout},
+
+		sessionHeader: cfg.SessionHeader,
 	}
 }
 
@@ -198,6 +204,7 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
+	session := sessionOf(req)
 
 	resp, err := doTokenRequest(ctx, o.http, o.tokens, func(token string) (*http.Request, error) {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(raw))
@@ -208,6 +215,9 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 		httpReq.Header.Set("Authorization", "Bearer "+token)
 		for name, value := range o.headers {
 			httpReq.Header.Set(name, value)
+		}
+		if o.sessionHeader != "" {
+			httpReq.Header.Set(o.sessionHeader, session)
 		}
 		return httpReq, nil
 	})
