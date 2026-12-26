@@ -525,3 +525,41 @@ func TestSystemFuncIsConsultedPerRun(t *testing.T) {
 		t.Fatalf("an empty SystemFunc result should fall back to System, got %q", provider.requests[2].System)
 	}
 }
+
+func TestLoopKeepsOneSessionPerConversation(t *testing.T) {
+	provider := &scriptedProvider{responses: []*model.Response{
+		toolResponse("1", "echo", `{}`), textResponse("done"), textResponse("again"), textResponse("other"),
+	}}
+	tools := NewRegistry()
+	if err := tools.Register(echoTool("echo", func(context.Context, json.RawMessage) (string, error) { return "ok", nil })); err != nil {
+		t.Fatal(err)
+	}
+	minute := 0
+	loop := quietLoop(t, Config{Provider: provider, Tools: tools, Clock: func() time.Time {
+		minute++
+		return time.Date(2026, 1, 2, 3, minute, 0, 0, time.UTC)
+	}})
+
+	first, err := loop.Run(context.Background(), []model.Message{{Role: model.RoleUser, Content: "hello"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := append(first.Messages, model.Message{Role: model.RoleUser, Content: "and now"})
+	if _, err := loop.Run(context.Background(), next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loop.Run(context.Background(), []model.Message{{Role: model.RoleUser, Content: "something else"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	ids := make([]string, 0, len(provider.requests))
+	for _, request := range provider.requests {
+		ids = append(ids, request.SessionID)
+	}
+	if len(ids) != 4 || ids[0] == "" || ids[0] != ids[1] || ids[0] != ids[2] {
+		t.Fatalf("one conversation has several ids: %v", ids)
+	}
+	if ids[3] == ids[0] {
+		t.Fatalf("two conversations share an id: %v", ids)
+	}
+}
