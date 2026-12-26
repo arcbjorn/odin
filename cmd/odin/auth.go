@@ -29,7 +29,7 @@ func cmdAuth(args []string) error {
 		return err
 	}
 
-	p, err := profile.Load(common.root, common.profile)
+	p, err := common.openProfile()
 	if err != nil {
 		return err
 	}
