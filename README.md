@@ -355,6 +355,9 @@ docker run --read-only --tmpfs /tmp --cap-drop ALL \
   ghcr.io/arcbjorn/odin run --profile personal
 ```
 
+A profile with the `shell` toolset needs something to call. `ghcr.io/arcbjorn/odin:shell` is the
+same binary on Alpine with `curl`, `jq` and `psql`.
+
 - `/etc/odin/profiles/NAME` is the profile, read-only: `config.toml`, the system
   files, `skills/`, `jobs/`, `migrations/`.
 - `/data` is everything the agent writes: `db.sqlite`, `notes/`, `auth/`,
