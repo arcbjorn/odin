@@ -33,6 +33,10 @@ import (
 type Profile struct {
 	Name string
 	Dir  string
+	// DataDir holds everything the agent writes: its database, notes,
+	// credentials, state and backups. It is Dir unless LoadWithData names
+	// another one.
+	DataDir string
 
 	// Soul is the system prompt, read from SOUL.md.
 	Soul string
@@ -224,6 +228,13 @@ var knownToolsets = map[string]bool{
 
 // Load reads and validates the profile named by name under root.
 func Load(root, name string) (*Profile, error) {
+	return LoadWithData(root, "", name)
+}
+
+// LoadWithData is Load for a profile that is installed read-only, as in a
+// container image or a mounted configuration: what the agent writes goes to
+// dataDir instead. An empty dataDir keeps everything in the profile.
+func LoadWithData(root, dataDir, name string) (*Profile, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("profile name is required")
 	}
@@ -247,14 +258,25 @@ func Load(root, name string) (*Profile, error) {
 		return nil, fmt.Errorf("profile path %s is not a directory", dir)
 	}
 
+	if dataDir == "" {
+		dataDir = dir
+	} else if info, err := os.Stat(dataDir); err != nil {
+		// Never created here: a volume that was not mounted would otherwise
+		// look like an agent without a past.
+		return nil, fmt.Errorf("data directory: %w", err)
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("data directory %s is not a directory", dataDir)
+	}
+
 	p := &Profile{
 		Name:          name,
 		Dir:           dir,
+		DataDir:       dataDir,
 		SkillsDir:     filepath.Join(dir, "skills"),
-		NotesDir:      filepath.Join(dir, "notes"),
-		DBPath:        filepath.Join(dir, "db.sqlite"),
-		AuthDir:       filepath.Join(dir, "auth"),
-		StateDir:      filepath.Join(dir, "state"),
+		NotesDir:      filepath.Join(dataDir, "notes"),
+		DBPath:        filepath.Join(dataDir, "db.sqlite"),
+		AuthDir:       filepath.Join(dataDir, "auth"),
+		StateDir:      filepath.Join(dataDir, "state"),
 		MigrationsDir: filepath.Join(dir, "migrations"),
 	}
 
@@ -271,7 +293,7 @@ func Load(root, name string) (*Profile, error) {
 		p.Config.SystemFiles = []string{"SOUL.md"}
 	}
 
-	soul, system, stamps, err := composeSystem(p.Dir, p.Name, p.Config.SystemFiles)
+	soul, system, stamps, err := composeSystem(p.Dir, p.DataDir, p.Name, p.Config.SystemFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -307,10 +329,12 @@ func optionalSystemFile(name string) bool {
 }
 
 // composeSystem reads the system files in order into one prompt.
-func composeSystem(dir, profile string, names []string) (soul, system string, stamps []systemStamp, err error) {
+func composeSystem(profileDir, dataDir, profile string, names []string) (soul, system string, stamps []systemStamp, err error) {
 	var parts []string
 	for i, name := range names {
+		dir := profileDir
 		if optionalSystemFile(name) {
+			dir = dataDir
 			if _, statErr := os.Stat(filepath.Join(dir, filepath.Clean(name))); errors.Is(statErr, fs.ErrNotExist) {
 				stamps = append(stamps, systemStamp{name: name})
 				continue
@@ -364,7 +388,7 @@ func (p *Profile) CurrentSystem() (system string, refreshed bool, err error) {
 	if !p.systemChanged() {
 		return p.System, false, nil
 	}
-	soul, system, stamps, err := composeSystem(p.Dir, p.Name, p.Config.SystemFiles)
+	soul, system, stamps, err := composeSystem(p.Dir, p.DataDir, p.Name, p.Config.SystemFiles)
 	if err != nil {
 		return p.System, false, err
 	}
@@ -375,7 +399,7 @@ func (p *Profile) CurrentSystem() (system string, refreshed bool, err error) {
 func (p *Profile) systemChanged() bool {
 	for _, s := range p.sys.stamps {
 		if s.path == "" {
-			if _, err := os.Stat(filepath.Join(p.Dir, filepath.Clean(s.name))); err == nil {
+			if _, err := os.Stat(filepath.Join(p.DataDir, filepath.Clean(s.name))); err == nil {
 				return true
 			}
 			continue
