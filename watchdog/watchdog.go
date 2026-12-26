@@ -17,6 +17,7 @@ package watchdog
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -301,13 +302,13 @@ func (w *Watchdog) send(ctx context.Context, text string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint,
 		strings.NewReader(params.Encode()))
 	if err != nil {
-		return err
+		return fmt.Errorf("send alert: %w", withoutURL(err))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, err := w.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("send alert: %w", err)
+		return fmt.Errorf("send alert: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 
@@ -316,6 +317,16 @@ func (w *Watchdog) send(ctx context.Context, text string) error {
 		return fmt.Errorf("telegram returned http %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// withoutURL drops the address that net/http puts into its errors: it carries
+// the bot token, and errors get logged.
+func withoutURL(err error) error {
+	var failed *url.Error
+	if errors.As(err, &failed) {
+		return failed.Err
+	}
+	return err
 }
 
 func readState(path string) (schedulerState, error) {
