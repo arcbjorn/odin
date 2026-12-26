@@ -463,6 +463,7 @@ func providerTokens(p *Profile) (map[string]model.TokenSource, error) {
 // mutation would keep the previous model's protocol.
 func buildTransport(pc ProviderConfig, tokens model.TokenSource, log *slog.Logger) (model.Provider, error) {
 	baseURL := providerBaseURL(pc)
+	sessionHeader := sessionHeaderFor(baseURL)
 	var provider model.Provider
 	switch providerAPIMode(pc) {
 	case "anthropic_messages":
@@ -472,12 +473,15 @@ func buildTransport(pc ProviderConfig, tokens model.TokenSource, log *slog.Logge
 		userAgent := ""
 		if pc.Subscription == "claude" {
 			userAgent = claudeCodeUserAgent()
+		} else if sessionHeader != "" {
+			userAgent = agentName
 		}
 		provider = model.NewAnthropic(model.AnthropicConfig{
 			Provider: pc.Name, Model: pc.Model, BaseURL: baseURL, Tokens: tokens,
 			Bearer:        pc.Subscription == "claude" || pc.Subscription == "minimax",
 			OAuthIdentity: pc.Subscription == "claude",
 			UserAgent:     userAgent,
+			SessionHeader: sessionHeader,
 			Effort:        pc.Effort,
 			Logger:        log,
 			DropThinking:  !strings.Contains(strings.ToLower(pc.Model), "claude"),
@@ -498,6 +502,8 @@ func buildTransport(pc ProviderConfig, tokens model.TokenSource, log *slog.Logge
 		}
 		if pc.Subscription == "kimi" {
 			headers = map[string]string{"User-Agent": "github.com/arcbjorn/odin/1"}
+		} else if sessionHeader != "" {
+			headers = map[string]string{"User-Agent": agentName}
 		}
 		provider = model.NewOpenAI(model.OpenAIConfig{
 			Provider:   pc.Name,
@@ -508,6 +514,8 @@ func buildTransport(pc ProviderConfig, tokens model.TokenSource, log *slog.Logge
 			Effort:     pc.Effort,
 			Headers:    headers,
 			Logger:     log,
+
+			SessionHeader: sessionHeader,
 		})
 	default:
 		return nil, fmt.Errorf("provider %q: could not resolve api mode", pc.Name)
@@ -524,6 +532,20 @@ func buildTransport(pc ProviderConfig, tokens model.TokenSource, log *slog.Logge
 		})
 	}
 	return provider, nil
+}
+
+// agentName is how Odin introduces itself to a provider that asks for it.
+const agentName = "odin/1.0"
+
+// sessionHeaderFor returns the header a provider wants an id of the conversation in.
+// OpenCode refuses requests without one, and asks clients to send their own name
+// too: https://opencode.ai/docs/go/#where-can-i-use-it
+func sessionHeaderFor(baseURL string) string {
+	parsed, err := url.Parse(baseURL)
+	if err == nil && strings.EqualFold(parsed.Scheme, "https") && strings.EqualFold(parsed.Hostname(), "opencode.ai") {
+		return "x-opencode-session"
+	}
+	return ""
 }
 
 func providerUsageKind(pc ProviderConfig, baseURL string) model.AccountUsageKind {
