@@ -29,7 +29,7 @@ func cmdVerify(args []string) error {
 	if *providerName == "" {
 		return errors.New("--provider is required")
 	}
-	p, err := profile.Load(common.root, common.profile)
+	p, err := common.openProfile()
 	if err != nil {
 		return err
 	}
@@ -211,6 +211,9 @@ func cmdStatus(args []string) error {
 	p := rt.Profile
 	fmt.Printf("profile   %s\n", p.Name)
 	fmt.Printf("dir       %s\n", p.Dir)
+	if p.DataDir != p.Dir {
+		fmt.Printf("data      %s\n", p.DataDir)
+	}
 	fmt.Printf("toolsets  %s\n", strings.Join(p.Config.Toolsets, ", "))
 	fmt.Printf("tools     %s\n", strings.Join(rt.Tools.Names(), ", "))
 	fmt.Printf("provider  %s\n", rt.Provider.Name())
