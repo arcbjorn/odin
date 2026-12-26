@@ -45,16 +45,18 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx build --load -t odin:try .
-          go run ./cmd/odin init --root "$PWD/try" --profile one --timezone UTC
+          # Not in the checkout: what the container writes is private to its user,
+          # and the build after this could not read past it.
+          cd "$(mktemp -d)"
+          go run -C "$GITHUB_WORKSPACE" ./cmd/odin init --root "$PWD/try" --profile one --timezone UTC
           mkdir data && mv try/profiles/one/db.sqlite data/
-          chmod -R a+rX try && chmod -R a+rwX data
+          chmod a+rx . && chmod -R a+rX try && chmod -R a+rwX data
           run() {
             docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --network none \
               -v "$PWD/try:/etc/odin:ro" -v "$PWD/data:/data" odin:try "$@"
           }
           run validate --profile one
           run backup --profile one
-          # The folder belongs to the user in the container, and only that one may look.
           test -n "$(sudo ls data/backups)"
       - uses: docker/login-action@v3
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
