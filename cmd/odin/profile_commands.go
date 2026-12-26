@@ -9,7 +9,6 @@ import (
 	"syscall"
 
 	"github.com/arcbjorn/odin/model"
-	"github.com/arcbjorn/odin/profile"
 )
 
 func cmdValidate(args []string) error {
@@ -21,7 +20,11 @@ func cmdValidate(args []string) error {
 	if err := common.resolve(); err != nil {
 		return err
 	}
-	report, err := profile.Validate(common.root, common.profile)
+	p, err := common.openProfile()
+	if err != nil {
+		return err
+	}
+	report, err := p.Check()
 	if err != nil {
 		return err
 	}
@@ -162,7 +165,7 @@ func cmdTimezone(args []string) error {
 	if err := common.resolve(); err != nil {
 		return err
 	}
-	p, err := profile.Load(common.root, common.profile)
+	p, err := common.openProfile()
 	if err != nil {
 		return err
 	}
