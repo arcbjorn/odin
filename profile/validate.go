@@ -32,6 +32,11 @@ func Validate(root, name string) (*ValidationReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.Check()
+}
+
+// Check is Validate for a profile that is loaded already.
+func (p *Profile) Check() (*ValidationReport, error) {
 	zone, source, err := p.Timezone()
 	if err != nil {
 		return nil, err
