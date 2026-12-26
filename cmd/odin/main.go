@@ -87,6 +87,7 @@ func usage() {
 
 Common flags:
   --root DIR    profile root (default $ODIN_ROOT, else current directory)
+  --data DIR    where the agent writes (default $ODIN_DATA, else the profile)
   --verbose     debug logging
 `)
 }
