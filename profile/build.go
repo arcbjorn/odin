@@ -463,7 +463,7 @@ func providerTokens(p *Profile) (map[string]model.TokenSource, error) {
 // mutation would keep the previous model's protocol.
 func buildTransport(pc ProviderConfig, tokens model.TokenSource, log *slog.Logger) (model.Provider, error) {
 	baseURL := providerBaseURL(pc)
-	sessionHeader := sessionHeaderFor(baseURL)
+	sessionHeader := sessionHeaderFor(pc.Name, baseURL)
 	var provider model.Provider
 	switch providerAPIMode(pc) {
 	case "anthropic_messages":
@@ -540,7 +540,14 @@ const agentName = "odin/1.0"
 // sessionHeaderFor returns the header a provider wants an id of the conversation in.
 // OpenCode refuses requests without one, and asks clients to send their own name
 // too: https://opencode.ai/docs/go/#where-can-i-use-it
-func sessionHeaderFor(baseURL string) string {
+//
+// The name of the provider says it as well, as it does for the wire protocol. The address
+// is another one behind a gateway that keeps the key and counts the tokens.
+func sessionHeaderFor(name, baseURL string) string {
+	switch name {
+	case "opencode-go", "opencode-zen", "opencode":
+		return "x-opencode-session"
+	}
 	parsed, err := url.Parse(baseURL)
 	if err == nil && strings.EqualFold(parsed.Scheme, "https") && strings.EqualFold(parsed.Hostname(), "opencode.ai") {
 		return "x-opencode-session"
