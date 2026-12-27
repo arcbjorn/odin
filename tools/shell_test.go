@@ -3,6 +3,8 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -85,5 +87,76 @@ func TestShellToolSchemaSmall(t *testing.T) {
 	props, _ := def.Schema["properties"].(map[string]any)
 	if len(props) > 6 {
 		t.Fatalf("schema too wide: %d props", len(props))
+	}
+}
+
+// All of the output was kept until the command ended, which can be more than there is memory.
+func TestShellKeepsOnlyTheEndInMemory(t *testing.T) {
+	out := &tail{max: 1000}
+	line := []byte(strings.Repeat("x", 99) + "\n")
+	for range 100_000 {
+		if n, err := out.Write(line); n != len(line) || err != nil {
+			t.Fatal(n, err)
+		}
+		if cap(out.kept) > 5000 {
+			t.Fatalf("it holds %d bytes", cap(out.kept))
+		}
+	}
+	if got := out.String(); !strings.HasPrefix(got, "[output truncated to last 1000 bytes]\n") || len(got) > 1050 {
+		t.Errorf("%d bytes: %.60q", len(got), got)
+	}
+	short := &tail{max: 10}
+	short.Write([]byte("0123456789\n"))
+	if got := short.String(); got != "0123456789" {
+		t.Errorf("nothing had to go: %q", got)
+	}
+}
+
+// Killing the shell alone left the rest of a pipeline running, and what it had put into the background.
+func TestShellEndsWhatItStarted(t *testing.T) {
+	dir, s := t.TempDir(), NewShell(ShellConfig{})
+	begin := time.Now()
+	for name, test := range map[string]struct {
+		command string
+		timeout int
+		want    string
+	}{
+		"pipeline": {"(sleep 3; touch " + dir + "/pipeline) | cat", 1, "[timed out after 1s]"},
+		// It keeps the output open, for which there are two seconds.
+		"background": {"(sleep 3; touch " + dir + "/background) & echo done", 0, "done"},
+		"detached":   {"(sleep 3; touch " + dir + "/detached) >/dev/null 2>&1 & echo done", 0, "done"},
+	} {
+		started := time.Now()
+		if got := runShell(t, s, shellInput{Command: test.command, Timeout: test.timeout}); got != test.want {
+			t.Errorf("%s: %q", name, got)
+		}
+		if took := time.Since(started); took > 2900*time.Millisecond {
+			t.Errorf("%s: it took %s", name, took)
+		}
+	}
+	time.Sleep(time.Until(begin.Add(6500 * time.Millisecond)))
+	left, err := os.ReadDir(dir)
+	if err != nil || len(left) > 0 {
+		t.Errorf("these went on: %v, %v", left, err)
+	}
+}
+
+// A log can carry the words of a stranger, and what a command prints goes to the model.
+func TestShellDoesNotShowCredentials(t *testing.T) {
+	t.Setenv("ODIN_TEST_TOKEN", "own-secret")
+	t.Setenv("ODIN_TEST_DSN", "for-commands")
+	s := NewShell(ShellConfig{Hide: []string{"ODIN_TEST_TOKEN"}})
+	if got := runShell(t, s, shellInput{Command: "env"}); strings.Contains(got, "own-secret") || !strings.Contains(got, "ODIN_TEST_DSN=for-commands") || !strings.Contains(got, "PATH=") {
+		t.Errorf("%q", got)
+	}
+	if runtime.GOOS != "linux" || os.Getuid() == 0 {
+		t.Skip("root may read every process")
+	}
+	command := shellInput{Command: "tr '\\0' '\\n' < /proc/$PPID/environ"}
+	if err := ShieldProcess(); err != nil {
+		t.Fatal(err)
+	}
+	if got := runShell(t, s, command); !strings.Contains(got, "denied") {
+		t.Errorf("/proc shows it: %.200q", got)
 	}
 }
