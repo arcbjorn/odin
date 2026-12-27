@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -17,6 +18,10 @@ import (
 // window and cost real money on every retry.
 const maxRows = 200
 
+// statementTimeout ends a statement that does not come to an end by itself, such as a
+// recursion without a limit. There is one connection, so it would hold up everything.
+const statementTimeout = 30 * time.Second
+
 // SQLite exposes a profile database to the model as two tools: `query` for
 // reads and `exec` for writes.
 //
@@ -27,6 +32,7 @@ type SQLite struct {
 	db              *sql.DB
 	tz              *time.Location
 	maxAffectedRows int64
+	timeout         time.Duration
 }
 
 // SQLiteConfig configures the profile database tools.
@@ -46,7 +52,7 @@ func NewSQLite(db *sql.DB, cfg SQLiteConfig) (*SQLite, error) {
 	if cfg.MaxAffectedRows < 0 {
 		return nil, fmt.Errorf("max affected rows must not be negative")
 	}
-	return &SQLite{db: db, tz: cfg.Location, maxAffectedRows: cfg.MaxAffectedRows}, nil
+	return &SQLite{db: db, tz: cfg.Location, maxAffectedRows: cfg.MaxAffectedRows, timeout: statementTimeout}, nil
 }
 
 // Now returns the current time in the profile's runtime zone.
@@ -115,6 +121,7 @@ func (s *SQLite) ExecTool() agent.Tool {
 			Description: "Run a single INSERT or UPDATE against the profile database. " +
 				"The profile-local clock is bound as :today (YYYY-MM-DD) and :now " +
 				"(YYYY-MM-DD HH:MM); SQLite's own date('now') and datetime('now') are UTC. " +
+				"To write a row that may exist, use INSERT ... ON CONFLICT(...) DO UPDATE SET ... " +
 				"Destructive and schema-changing statements are not allowed.",
 			Schema: map[string]any{
 				"type": "object",
@@ -145,6 +152,9 @@ func (s *SQLite) handleQuery(ctx context.Context, raw json.RawMessage) (string, 
 		return "", fmt.Errorf("query is read-only; use the exec tool to write")
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
 	// A leading WITH is not proof of a read: SQLite accepts WITH ... INSERT.
 	// Enforce read-only behavior in SQLite on the exact connection executing
 	// this call instead of relying only on the lexical check above.
@@ -164,11 +174,23 @@ func (s *SQLite) handleQuery(ctx context.Context, raw json.RawMessage) (string, 
 
 	rows, err := conn.QueryContext(ctx, stmt, s.timeArgs()...)
 	if err != nil {
-		return "", fmt.Errorf("sql error: %w", err)
+		return "", s.sqlError(ctx, err)
 	}
 	defer rows.Close()
 
-	return formatRows(rows)
+	out, err := formatRows(rows)
+	if err != nil {
+		return "", s.sqlError(ctx, err)
+	}
+	return out, nil
+}
+
+// sqlError says that it was the time, where that is why a statement failed.
+func (s *SQLite) sqlError(ctx context.Context, err error) error {
+	if ctx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("the statement was ended after %s; narrow it, or give a recursion a limit", s.timeout)
+	}
+	return fmt.Errorf("sql error: %w", err)
 }
 
 func (s *SQLite) handleExec(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -187,6 +209,9 @@ func (s *SQLite) handleExec(ctx context.Context, raw json.RawMessage) (string, e
 		return "", err
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", fmt.Errorf("begin write: %w", err)
@@ -195,7 +220,7 @@ func (s *SQLite) handleExec(ctx context.Context, raw json.RawMessage) (string, e
 
 	res, err := tx.ExecContext(ctx, stmt, s.timeArgs()...)
 	if err != nil {
-		return "", fmt.Errorf("sql error: %w", err)
+		return "", s.sqlError(ctx, err)
 	}
 
 	affected, _ := res.RowsAffected()
@@ -356,9 +381,18 @@ func isReadOnly(stmt string) bool {
 	return head == "select" || head == "with"
 }
 
+// orReplace matches the conflict clause that deletes. Looked for in a statement without its
+// literals and comments, so a blank stands for each of those.
+var orReplace = regexp.MustCompile(`(?i)^\s*(insert|update)\s+or\s+replace\b`)
+
 func checkWriteVerb(stmt string) error {
 	switch firstWord(stmt) {
 	case "insert", "update":
+		if orReplace.MatchString(stripLiteralsAndComments(stmt)) {
+			// It deletes the row that is there first, with every column that the statement does
+			// not name, and reports one row affected as if nothing had been lost.
+			return fmt.Errorf("OR REPLACE is not permitted, because it deletes the row that is there; use INSERT ... ON CONFLICT(...) DO UPDATE SET ...")
+		}
 		return nil
 	case "delete", "drop", "alter", "truncate":
 		// The database is an append-mostly log. Losing history silently is
