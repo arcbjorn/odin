@@ -14,46 +14,39 @@ import (
 	"github.com/arcbjorn/odin/transcript"
 )
 
-// send delivers a reply, splitting it if it exceeds Telegram's limit.
+// message is one that goes out.
+type message struct {
+	ChatID int64  `json:"chat_id"`
+	Text   string `json:"text"`
+	// Buttons is the keyboard, nil to derive it from the text. A retry carries only what never
+	// landed, which rarely still holds the numbered list, so it has to keep the original one.
+	Buttons []byte `json:"buttons,omitempty"`
+	// Source is what the transcript calls it.
+	Source string `json:"source,omitempty"`
+	// Answers is the id of the message that this is the answer to.
+	Answers int64 `json:"answers,omitempty"`
+}
+
+// send delivers a message, splitting it if it exceeds Telegram's limit. tries is how often a part is
+// tried that Telegram did not accept.
 //
 // It returns the text that never landed alongside the failure. A caller that
 // must not lose the message can then queue exactly the remainder instead of
 // repeating chunks the user already received.
-func (t *Telegram) send(ctx context.Context, chatID int64, text string) (undelivered string, err error) {
-	return t.sendAs(ctx, chatID, text, nil, transcript.SourceChat)
-}
-
-// sendWithButtons is send with the keyboard supplied rather than derived.
 //
-// A retry of a partial send carries only the chunks that never landed, and that
-// remainder usually no longer holds the numbered list — re-deriving from it
-// would yield nil and the brief would arrive with no keyboard at all. So the
-// caller that already knows the original keyboard passes it back in. buttons
-// nil means "derive from text", which is every first attempt.
-func (t *Telegram) sendWithButtons(ctx context.Context, chatID int64, text string, buttons []byte) (undelivered string, err error) {
-	return t.sendAs(ctx, chatID, text, buttons, transcript.SourceOutbox)
-}
-
-// sendAs is sendWithButtons with the transcript source named. Recording
-// happens here, at the one choke point every outbound message passes, and
+// Recording happens here, at the one choke point every outbound message passes, and
 // only once the whole text has landed: a partial delivery is queued and
 // re-sent through this same path, where it is recorded on its own.
-func (t *Telegram) sendAs(ctx context.Context, chatID int64, text string, buttons []byte, source string) (undelivered string, err error) {
-	text = strings.TrimSpace(text)
+func (t *Telegram) send(ctx context.Context, m message, tries int) (undelivered string, err error) {
+	text := strings.TrimSpace(m.Text)
 	if text == "" {
 		return "", nil
 	}
-	defer func() {
-		if err == nil {
-			t.record(ctx, chatID, transcript.RoleAssistant, source, text, 0)
-		}
-	}()
-
-	if buttons == nil {
+	if m.Buttons == nil {
 		// Derived from the whole reply, not the final chunk: a split could put
 		// the numbered list in one message and its closing question in the
 		// next, and the keyboard has to reflect every item he can see.
-		buttons = verdictButtons(text)
+		m.Buttons = verdictButtons(text)
 	}
 
 	chunks := splitMessage(text, maxMessageRunes)
@@ -62,22 +55,36 @@ func (t *Telegram) sendAs(ctx context.Context, chatID int64, text string, button
 		// the conversation rather than stranded mid-brief.
 		var markup []byte
 		if i == len(chunks)-1 {
-			markup = buttons
+			markup = m.Buttons
 		}
-		if err := t.sendChunk(ctx, chatID, chunk, markup); err != nil {
-			t.log.Error("send failed", "chat_id", chatID, "error", err)
+		if err := t.sendChunk(ctx, m.ChatID, chunk, markup, tries); err != nil {
+			t.log.Error("send failed", "chat_id", m.ChatID, "error", err)
 			return strings.Join(chunks[i:], "\n\n"), err
 		}
 	}
+	t.record(ctx, transcript.Entry{ChatID: m.ChatID, Role: transcript.RoleAssistant, Source: m.Source, Text: text, MessageID: m.Answers})
 	return "", nil
 }
 
-// reply sends an answer to an interactive turn. The failure is already logged
-// inside send and there is nothing further to do with it: the user is present
-// and will ask again, so queueing a chat reply for later would deliver an
-// answer to a question they have moved on from.
-func (t *Telegram) reply(ctx context.Context, chatID int64, text string) {
-	_, _ = t.send(ctx, chatID, text)
+// deliver is send for what must not get lost: what cannot be sent now goes into the outbox.
+func (t *Telegram) deliver(ctx context.Context, m message) error {
+	// Derived here, before the split, so a partial failure can queue the
+	// remainder together with the keyboard the whole brief earned.
+	m.Buttons = verdictButtons(m.Text)
+	undelivered, err := t.send(ctx, m, maxSendTries)
+	if err != nil && undelivered != "" {
+		m.Text = undelivered
+		t.outbox.queue(outboxEntry{message: m, QueuedAt: time.Now()})
+	}
+	return err
+}
+
+// reply sends the answer to a message of the user. Once it is on its way, the message waits no
+// longer: the work is done, and doing it again would be worse than a late answer.
+func (t *Telegram) reply(chatID, answers int64, text string) {
+	if t.deliver(t.work, message{ChatID: chatID, Text: text, Source: transcript.SourceChat, Answers: answers}) != nil {
+		t.note(chatID, answers, "answered", (*transcript.Store).Answered)
+	}
 }
 
 // sendChunk delivers one chunk via Bot API 10.1 sendRichMessage, which renders
@@ -85,8 +92,12 @@ func (t *Telegram) reply(ctx context.Context, chatID int64, text string) {
 // MarkdownV2 cannot express. richMarkdown only fixes soft breaks and table
 // alignment; nothing is escaped. If the endpoint is unavailable (an older
 // server), it latches off and every send after uses plain text.
+//
+// Plain text is for what Telegram does not accept as rich text. Other failures do not say
+// that: a message whose confirmation got lost would arrive twice.
+//
 // markup is an optional inline_keyboard payload; nil sends no keyboard.
-func (t *Telegram) sendChunk(ctx context.Context, chatID int64, chunk string, markup []byte) error {
+func (t *Telegram) sendChunk(ctx context.Context, chatID int64, chunk string, markup []byte, tries int) error {
 	if !t.richDisabled.Load() {
 		payload, _ := json.Marshal(map[string]string{"markdown": richMarkdown(chunk)})
 		params := url.Values{
@@ -96,13 +107,17 @@ func (t *Telegram) sendChunk(ctx context.Context, chatID int64, chunk string, ma
 		if len(markup) > 0 {
 			params.Set("reply_markup", string(markup))
 		}
-		res, err := t.call(ctx, "sendRichMessage", params)
+		res, err := t.callPatiently(ctx, "sendRichMessage", params, tries)
 		if err == nil {
 			t.trackSent(chatID, res)
 			return nil
 		}
-		if isRichUnavailable(err) {
+		var failed *apiError
+		switch {
+		case isRichUnavailable(err):
 			t.richDisabled.Store(true)
+		case !errors.As(err, &failed) || (failed.Code != http.StatusBadRequest && failed.Code < 500):
+			return err
 		}
 		t.log.Warn("sendRichMessage failed, sending plain text", "chat_id", chatID, "error", err)
 	}
@@ -114,21 +129,56 @@ func (t *Telegram) sendChunk(ctx context.Context, chatID int64, chunk string, ma
 	if len(markup) > 0 {
 		params.Set("reply_markup", string(markup))
 	}
-	res, err := t.call(ctx, "sendMessage", params)
+	res, err := t.callPatiently(ctx, "sendMessage", params, tries)
 	if err == nil {
 		t.trackSent(chatID, res)
 	}
 	return err
 }
 
+// Bounds of callPatiently. What needs longer goes into the outbox.
+const (
+	maxSendTries = 3
+	maxSendWait  = 45 * time.Second
+)
+
+// callPatiently is call for what must not get lost. It waits when Telegram asks for it, and tries
+// again when Telegram says that it has a problem. In both cases the message was not accepted.
+func (t *Telegram) callPatiently(ctx context.Context, method string, params url.Values, tries int) (json.RawMessage, error) {
+	for try := 1; ; try++ {
+		result, err := t.call(ctx, method, params)
+		var failed *apiError
+		if err == nil || try >= tries || !errors.As(err, &failed) {
+			return result, err
+		}
+		wait := time.Duration(try) * t.sendPause
+		if failed.Code == http.StatusTooManyRequests {
+			wait = max(wait, failed.RetryAfter)
+		} else if failed.Code < 500 {
+			return result, err
+		}
+		if wait > maxSendWait {
+			return result, err
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return result, err
+		}
+	}
+}
+
 // isRichUnavailable reports whether the error means the sendRichMessage
 // endpoint does not exist (an older Bot API), as opposed to a per-message or
-// transient failure — only then is it worth latching rich off for good.
+// transient failure — only then is it worth latching rich off for good. "Not
+// found" alone is not enough: that can be a chat.
 func isRichUnavailable(err error) bool {
+	var failed *apiError
+	if errors.As(err, &failed) && failed.Code == http.StatusNotFound {
+		return true
+	}
 	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "not found") ||
-		strings.Contains(s, "no such method") ||
-		strings.Contains(s, "unknown method")
+	return strings.Contains(s, "no such method") || strings.Contains(s, "unknown method")
 }
 
 func (t *Telegram) sendChatAction(ctx context.Context, chatID int64, action string) {
@@ -207,19 +257,10 @@ func (t *Telegram) NotifyFrom(ctx context.Context, chatID int64, source, text st
 		// addressed to someone who is not allowed to receive it.
 		return fmt.Errorf("chat %d is not in the allowlist", chatID)
 	}
-	// Derived here, before the split, so a partial failure can queue the
-	// remainder together with the keyboard the whole brief earned. The tail on
-	// its own rarely still holds the numbered list.
-	buttons := verdictButtons(text)
-
-	undelivered, err := t.sendAs(ctx, chatID, text, buttons, source)
-	if err == nil {
-		return nil
+	if err := t.deliver(ctx, message{ChatID: chatID, Text: text, Source: source}); err != nil {
+		return fmt.Errorf("deliver to chat %d (queued for retry): %w", chatID, err)
 	}
-	if undelivered != "" {
-		t.outbox.queueWithButtons(chatID, undelivered, buttons, time.Now())
-	}
-	return fmt.Errorf("deliver to chat %d (queued for retry): %w", chatID, err)
+	return nil
 }
 
 func (t *Telegram) call(ctx context.Context, method string, params url.Values) (json.RawMessage, error) {
@@ -245,14 +286,33 @@ func (t *Telegram) call(ctx context.Context, method string, params url.Values) (
 
 	var parsed apiResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		if resp.StatusCode != http.StatusOK { // the page of a proxy
+			return nil, &apiError{Method: method, Code: resp.StatusCode, Description: http.StatusText(resp.StatusCode)}
+		}
 		return nil, fmt.Errorf("decode %s response: %w", method, err)
 	}
 	if !parsed.OK {
-		// The token appears in the URL, so never echo the endpoint in an
-		// error — these get logged.
-		return nil, fmt.Errorf("telegram %s failed: %s", method, parsed.Description)
+		code := parsed.ErrorCode
+		if code == 0 {
+			code = resp.StatusCode
+		}
+		return nil, &apiError{Method: method, Code: code, Description: parsed.Description,
+			RetryAfter: time.Duration(parsed.Parameters.RetryAfter) * time.Second}
 	}
 	return parsed.Result, nil
+}
+
+// apiError is a refusal by Telegram. The token appears in the URL, so it never
+// says the endpoint — errors get logged.
+type apiError struct {
+	Method      string
+	Code        int
+	Description string
+	RetryAfter  time.Duration
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("telegram %s failed: %s", e.Method, e.Description)
 }
 
 // withoutURL drops the address that net/http puts into its errors. Telegram's
