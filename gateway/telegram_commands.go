@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,34 +65,39 @@ type clearedContext struct {
 	exchanges int
 	// span is how long the dropped conversation ran.
 	span time.Duration
+	// busy says that a message sent before the reset is still being answered.
+	busy bool
 }
 
-// clearChat deletes the tracked messages and resets the conversation, and
-// reports what was dropped. Telegram only lets a bot delete messages from the
+// detach ends the conversation of a chat, and reports what was dropped and which
+// messages can be deleted. What was sent before and is not answered yet is still
+// answered, in the old conversation: it may be something to log, and a reset must
+// not lose it.
+//
+// Telegram only lets a bot delete messages from the
 // last 48h, and only ones it has the ID for (since this process started), so
 // this clears the recent visible chat rather than the entire history — the most
 // a bot can do. Deletion is best effort: a message too old or already gone is
 // skipped silently.
-func (t *Telegram) clearChat(ctx context.Context, chatID int64) clearedContext {
+func (t *Telegram) detach(chatID int64) (cleared clearedContext, messages []int64) {
 	t.mu.Lock()
-	ids := t.deletable[chatID]
+	messages = t.deletable[chatID]
 	sess := t.sessions[chatID]
 	delete(t.deletable, chatID)
 	delete(t.sessions, chatID)
 	t.mu.Unlock()
 
-	var cleared clearedContext
 	if sess != nil {
 		cleared = sess.summarize(time.Now())
+		cleared.busy = sess.busy()
+		t.mu.Lock()
+		t.detached[chatID] = append(slices.DeleteFunc(t.detached[chatID], func(old *session) bool { return !old.busy() }), sess)
+		t.mu.Unlock()
 		// A reset is not amnesia — and what he said in this context should
 		// not be lost either. Archive it in the background before it goes.
-		go t.archive(ctx, chatID, sess)
+		t.enqueue(sess, func() { t.archive(chatID, sess) })
 	}
-
-	for _, id := range ids {
-		t.deleteMessage(ctx, chatID, id)
-	}
-	return cleared
+	return cleared, messages
 }
 
 func (s *session) summarize(now time.Time) clearedContext {
@@ -120,6 +126,9 @@ func (t *Telegram) contextResetReport(cleared clearedContext) string {
 		kept = "persona and profile data"
 	}
 
+	if cleared.busy {
+		return "Context cleared. What you sent before is still being worked on, and that answer will come.\nKept: " + kept + "."
+	}
 	if cleared.exchanges == 0 {
 		// Worth naming the idle timeout here: finding the context already
 		// empty is exactly when someone wonders whether the agent forgot on
@@ -422,9 +431,10 @@ func (t *Telegram) session(chatID int64) *session {
 		// Expired sessions are dropped to bound memory and cost — after the
 		// archival turn has had its chance to write down what mattered.
 		t.log.Info("session expired, starting fresh", "chat_id", chatID)
-		go t.archive(context.Background(), chatID, sess)
+		old := sess
+		t.enqueue(old, func() { t.archive(chatID, old) })
 	}
-	sess = &session{lastSeen: time.Now()}
+	sess = &session{lastSeen: time.Now(), startedAt: time.Now()}
 	t.sessions[chatID] = sess
 	return sess
 }
