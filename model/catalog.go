@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ModelCatalog is implemented by transports with a live model-list endpoint.
@@ -17,6 +18,10 @@ type ModelCatalog interface {
 	Provider
 	Models(ctx context.Context) ([]string, error)
 }
+
+// lookupTimeout bounds a question that no model has to think about. The clients of the transports have no
+// limit of their own, because an answer of a model may take minutes.
+const lookupTimeout = 60 * time.Second
 
 // ErrCatalogUnsupported means the provider has no known model-list endpoint.
 var ErrCatalogUnsupported = errors.New("model catalog is not supported")
@@ -154,6 +159,8 @@ func fetchModels(
 	if _, err := url.ParseRequestURI(endpoint); err != nil {
 		return nil, fmt.Errorf("invalid model catalog url: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
 	resp, err := doTokenRequest(ctx, client, tokens, func(token string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
