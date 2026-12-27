@@ -195,10 +195,10 @@ func TestResponsesReplaysOpaqueOutput(t *testing.T) {
 			if !strings.Contains(joined, `"type":"reasoning"`) || !strings.Contains(joined, `"encrypted_content":"opaque"`) {
 				t.Fatalf("opaque response output was not replayed: %s", joined)
 			}
-			return sseResponse(http.StatusOK, "data: {\"type\":\"response.completed\",\"response\":"+
+			return sseResponse(http.StatusOK, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":"+
 				`{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n"), nil
 		}
-		return sseResponse(http.StatusOK, "data: {\"type\":\"response.completed\",\"response\":"+
+		return sseResponse(http.StatusOK, "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"i1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"query\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":"+
 			`{"status":"completed","output":[{"type":"reasoning","encrypted_content":"opaque"},{"type":"function_call","call_id":"c1","name":"query","arguments":"{}"}]}}`+"\n\n"), nil
 	})}
 
@@ -240,5 +240,32 @@ func TestXAIResponsesOmitsReasoningEffort(t *testing.T) {
 	})
 	if err != nil || response.Text != "ok" {
 		t.Fatalf("response=%+v err=%v", response, err)
+	}
+}
+
+// Why codex gave up was hidden behind "no terminal event", and without a reason it passed as an empty answer.
+func TestAFailedResponsesStreamSaysWhy(t *testing.T) {
+	for stream, want := range map[string]string{
+		`{"type":"error","code":"x","message":"usage limit reached"}`:                    "usage limit reached",
+		`{"type":"response.failed","response":{"status":"failed"}}`:                      "no reason given",
+		`{"type":"response.failed","response":{"error":{"message":"server is broken"}}}`: "server is broken",
+	} {
+		if response, err := projectResponsesStream([]byte("data: " + stream + "\n\n")); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %+v, %v", stream, response, err)
+		}
+	}
+	if !responsesDone([]byte(`{"type":"response.completed","response":{}}`)) || responsesDone([]byte(`{"type":"response.output_text.delta","delta":"\"response.completed\""}`)) {
+		t.Error("the last event is not recognised")
+	}
+}
+
+// With the token limit reached, the last call is half written, and the agent loop has to know.
+func TestAResponsesCallCutOffIsMarked(t *testing.T) {
+	stream := `data: {"type":"response.output_item.added","item":{"id":"i1","type":"function_call","call_id":"c1","name":"exec"}}` + "\n\n" +
+		`data: {"type":"response.function_call_arguments.delta","item_id":"i1","delta":"{\"sql\":\"INS"}` + "\n\n" +
+		`data: {"type":"response.incomplete","response":{"status":"incomplete"}}` + "\n\n"
+	response, err := projectResponsesStream([]byte(stream))
+	if err != nil || response.StopReason != StopLength || len(response.ToolCalls) != 1 {
+		t.Errorf("%+v, %v", response, err)
 	}
 }
