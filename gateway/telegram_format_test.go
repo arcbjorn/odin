@@ -8,6 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/arcbjorn/odin/transcript"
 )
 
 func TestHardBreaks(t *testing.T) {
@@ -85,7 +88,7 @@ func TestSendUsesRichMessage(t *testing.T) {
 	defer srv.Close()
 
 	g := newRawGateway(t, srv)
-	g.send(context.Background(), 1, "**hi** there")
+	g.send(context.Background(), message{ChatID: 1, Text: "**hi** there", Source: transcript.SourceChat}, 1)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -118,8 +121,8 @@ func TestSendFallsBackWhenRichUnavailable(t *testing.T) {
 	defer srv.Close()
 
 	g := newRawGateway(t, srv)
-	g.send(context.Background(), 1, "first")
-	g.send(context.Background(), 1, "second")
+	g.send(context.Background(), message{ChatID: 1, Text: "first", Source: transcript.SourceChat}, 1)
+	g.send(context.Background(), message{ChatID: 1, Text: "second", Source: transcript.SourceChat}, 1)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -155,6 +158,7 @@ func newRawGateway(t *testing.T, srv *httptest.Server) *Telegram {
 	}
 	g.http = srv.Client()
 	g.baseURL = srv.URL
+	g.sendPause = time.Millisecond
 	return g
 }
 
