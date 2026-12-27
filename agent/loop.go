@@ -16,8 +16,10 @@ import (
 
 // Defaults for Config. Stopping with a clear blocker is safer than looping.
 const (
-	DefaultMaxTurns  = 20
-	DefaultMaxTokens = 4096
+	DefaultMaxTurns = 20
+	// DefaultMaxTokens counts what a model thinks as well. With 4096, one that thought for long had
+	// nothing left to answer with.
+	DefaultMaxTokens = 16000
 
 	// defaultExactFailureLimit blocks a repeatedly failing call.
 	defaultExactFailureLimit = 3
@@ -112,6 +114,8 @@ type Result struct {
 	Usage     model.Usage
 	RateLimit *model.RateLimit
 	ToolCalls int
+	// CutOff says that the model reached its token limit before the answer was complete. Text says so too.
+	CutOff bool
 
 	// Provider and Model record who actually served the final turn — the
 	// fallback chain may have moved off the primary mid-conversation.
@@ -171,12 +175,17 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 
 		if len(resp.ToolCalls) == 0 {
 			result.Text = resp.Text
-			result.Messages = messages
 			if resp.StopReason == model.StopLength {
 				// Truncated mid-thought. Surface it rather than passing off a
-				// half-written answer as complete.
-				l.log.Warn("response hit max_tokens", "turn", turn, "max_tokens", l.cfg.MaxTokens)
+				// half-written answer as complete, or an empty one as nothing to say.
+				l.log.Warn("response hit max_tokens", "turn", turn, "max_tokens", l.cfg.MaxTokens, "empty", strings.TrimSpace(resp.Text) == "")
+				result.CutOff, result.Text = true, cutOff(resp.Text, l.cfg.MaxTokens)
+				if strings.TrimSpace(resp.Text) == "" {
+					// Some providers refuse a history with an empty answer in it.
+					messages[len(messages)-1].Content = result.Text
+				}
 			}
+			result.Messages = messages
 			return result, nil
 		}
 
@@ -215,6 +224,14 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 	result.Messages = messages
 	result.Text = "Stopped: reached the maximum number of turns without finishing."
 	return result, fmt.Errorf("exceeded max turns (%d)", l.cfg.MaxTurns)
+}
+
+// cutOff says to whoever reads an answer that the rest of it is missing.
+func cutOff(text string, limit int) string {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Sprintf("No answer: the model used all %d tokens it may write while it was still thinking.", limit)
+	}
+	return strings.TrimRight(text, " \n") + fmt.Sprintf("\n\n(Cut off here: the answer reached its limit of %d tokens.)", limit)
 }
 
 // localTimeMarker opens the stamp stampLocalTime writes, so the model can tell
