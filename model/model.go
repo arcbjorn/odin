@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // Role values used in Message.Role.
@@ -153,9 +154,9 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("%s: http %d: %s", e.Provider, e.Status, e.Message)
 }
 
-// Retryable reports whether a different provider might succeed where this one
-// failed. Auth, rate-limit, and server errors are worth failing over; a 400 is
-// usually our own malformed request and will fail identically everywhere.
+// Retryable reports whether the failure is about the provider and not about the
+// request: auth, rate-limit, and server errors. Such a provider is left alone for
+// a while. The chain asks the next one either way.
 //
 // 403 is included deliberately: on 2026-07-14 xAI returned 403 "out of
 // credits" on every turn, and on 2026-07-12 403 "not available in your region"
@@ -166,4 +167,19 @@ func (e *Error) Retryable() bool {
 		return true
 	}
 	return e.Status >= 500
+}
+
+// passing reports whether the same request may get through a few seconds later.
+func (e *Error) passing() bool {
+	return e.Status == 408 || e.Status == 425 || e.Status >= 500
+}
+
+// whole returns the answer, or an error when there is nothing in it. Without that, a
+// chat stays silent and a job looks like one that had nothing to say. An answer that
+// is empty because of the token limit is not one of these: the agent loop says so.
+func whole(resp *Response) (*Response, error) {
+	if len(resp.ToolCalls) > 0 || resp.StopReason == StopLength || strings.TrimSpace(resp.Text) != "" {
+		return resp, nil
+	}
+	return nil, &Error{Provider: resp.Provider, Status: 502, Message: "the answer is empty"}
 }
