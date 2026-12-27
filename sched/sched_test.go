@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -383,11 +382,16 @@ func TestSchedulerSkipsOverlappingRun(t *testing.T) {
 	clock.set(time.Date(2026, 7, 20, 7, 1, 10, 0, loc))
 	s.tick(context.Background())
 	health := s.Health()
-	if len(health) != 1 || !health[0].LastSkipped ||
-		!strings.Contains(health[0].LastError, "still active") {
-		t.Fatalf("overlap not recorded as skipped: %+v", health)
+	// The record of the run that goes on stays: the next start knows it by that if it is interrupted.
+	if len(health) != 1 || !health[0].Running || health[0].LastSkipped {
+		t.Fatalf("the run that goes on is not recorded any more: %+v", health)
 	}
 	close(release)
+	s.runs.Wait()
+	// Afterwards the time that was skipped counts as served, or a restart would catch up on it.
+	if rec, _ := s.state.last("Radar"); rec.Running || !rec.Due.Equal(time.Date(2026, 7, 20, 7, 1, 0, 0, loc)) {
+		t.Fatalf("%+v", rec)
+	}
 }
 
 // Firing a 07:00 daily report at 15:00 is worse than skipping it: the content
