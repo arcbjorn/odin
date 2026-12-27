@@ -69,36 +69,41 @@ func (a *answer) reason(err error) error {
 	return err
 }
 
-func (a *answer) streams() bool {
+// streamed says whether payload came as a stream. Not every provider, or proxy before it, names the type.
+func (a *answer) streamed(payload []byte) bool {
 	kind, _, _ := mime.ParseMediaType(a.Header.Get("Content-Type"))
-	return kind == "text/event-stream"
+	payload = bytes.TrimLeft(payload, " \r\n")
+	return kind == "text/event-stream" || bytes.HasPrefix(payload, []byte("data:")) ||
+		bytes.HasPrefix(payload, []byte("event:")) || bytes.HasPrefix(payload, []byte(":"))
 }
 
-// read returns the whole body. In a stream every event ends the silence. A comment does not: some
-// providers send one every few seconds to a request that waits in a queue.
-func (a *answer) read() ([]byte, error) {
-	if !a.streams() {
-		payload, err := io.ReadAll(io.LimitReader(a.Body, maxAnswerBytes))
-		if err != nil {
-			return nil, a.reason(err)
-		}
-		return payload, nil
-	}
+// read returns the body up to its end, or up to the event that last says is the last one: some providers
+// keep the connection open after it, and others cut it. In a stream every event ends the silence. A comment
+// does not: some providers send one every few seconds to a request that waits in a queue.
+//
+// With an error comes what was read until then, which can still be a whole answer.
+func (a *answer) read(last func(event []byte) bool) ([]byte, error) {
 	var payload []byte
 	for lines := bufio.NewReaderSize(io.LimitReader(a.Body, maxAnswerBytes), 64<<10); ; {
 		line, err := lines.ReadBytes('\n')
 		payload = append(payload, line...)
-		if bytes.HasPrefix(line, []byte("data:")) {
+		if event, is := bytes.CutPrefix(line, []byte("data:")); is {
 			a.timer.Reset(a.silence)
+			if last(bytes.TrimSpace(event)) {
+				return payload, nil
+			}
 		}
 		if errors.Is(err, io.EOF) {
 			return payload, nil
 		}
 		if err != nil {
-			return nil, a.reason(err)
+			return payload, a.reason(err)
 		}
 	}
 }
+
+// chatDone is the last event of a streamed chat completion.
+func chatDone(event []byte) bool { return bytes.Equal(event, []byte("[DONE]")) }
 
 // oaiChunk is one event of a streamed chat completion.
 type oaiChunk struct {
@@ -136,7 +141,7 @@ func projectChatStream(payload []byte) (*oaiResponse, error) {
 		if data = bytes.TrimSpace(data); !is || len(data) == 0 {
 			continue
 		}
-		if bytes.Equal(data, []byte("[DONE]")) {
+		if chatDone(data) {
 			done = true
 			continue
 		}
