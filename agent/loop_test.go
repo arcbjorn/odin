@@ -594,3 +594,103 @@ func (cutOffProvider) Name() string { return "cut/off" }
 func (c cutOffProvider) Complete(context.Context, model.Request) (*model.Response, error) {
 	return &model.Response{Text: string(c), StopReason: model.StopLength}, nil
 }
+
+// What a tool did stays done when the next request fails. A result without the messages made the agent
+// forget it, and the user, who read "something went wrong", said it again.
+func TestWhatWasDoneSurvivesAFailure(t *testing.T) {
+	ran := 0
+	tools := NewRegistry()
+	tools.MustRegister(echoTool("exec", func(context.Context, json.RawMessage) (string, error) { ran++; return "OK: 1 row", nil }))
+	p := &failingProvider{after: 1, first: toolResponse("a", "exec", `{"q":"x"}`)}
+	res, err := quietLoop(t, Config{Provider: p, Tools: tools}).Run(context.Background(), userMsg("log my dinner"))
+	if err == nil || ran != 1 {
+		t.Fatalf("it ran %d times, %v", ran, err)
+	}
+	if len(res.Messages) != 3 || res.Messages[2].Role != model.RoleTool || res.Messages[2].Content != "OK: 1 row" {
+		t.Errorf("%+v", res.Messages)
+	}
+}
+
+type failingProvider struct {
+	after, calls int
+	first        *model.Response
+}
+
+func (*failingProvider) Name() string { return "failing" }
+func (f *failingProvider) Complete(context.Context, model.Request) (*model.Response, error) {
+	if f.calls++; f.calls > f.after {
+		return nil, errors.New("all providers failed")
+	}
+	return f.first, nil
+}
+
+// At the token limit the last call is half written, and one whose input had not begun ran with none.
+func TestNoCallRunsThatWasCutOff(t *testing.T) {
+	ran := 0
+	tools := NewRegistry()
+	tools.MustRegister(echoTool("write", func(context.Context, json.RawMessage) (string, error) { ran++; return "OK", nil }))
+	p := &scriptedProvider{responses: []*model.Response{
+		{StopReason: model.StopLength, ToolCalls: []model.ToolCall{
+			{ID: "a", Name: "write", Input: json.RawMessage(`{"q":"a long no`)}, {ID: "b", Name: "write", Input: json.RawMessage(`{}`)}}},
+		textResponse("shorter now"),
+	}}
+	res, err := quietLoop(t, Config{Provider: p, Tools: tools, MaxTokens: 77}).Run(context.Background(), userMsg("write it down"))
+	if err != nil || ran != 0 || res.Text != "shorter now" {
+		t.Fatalf("it ran %d times: %+v, %v", ran, res, err)
+	}
+	sent := p.requests[1].Messages
+	if len(sent) != 4 {
+		t.Fatalf("%+v", sent)
+	}
+	for _, answer := range sent[2:] {
+		if answer.Role != model.RoleTool || !strings.Contains(answer.Content, "limit of 77 tokens") {
+			t.Errorf("%+v", answer)
+		}
+	}
+	if _, err := json.Marshal(sent); err != nil {
+		t.Errorf("no provider can be sent this history: %v", err)
+	}
+}
+
+// DeepSeek refuses a request in which the result of a tool has no content.
+func TestAnEmptyResultIsNamed(t *testing.T) {
+	tools := NewRegistry()
+	tools.MustRegister(echoTool("read_file", func(context.Context, json.RawMessage) (string, error) { return "\n", nil }))
+	p := &scriptedProvider{responses: []*model.Response{toolResponse("a", "read_file", `{"q":"x"}`), textResponse("it is empty")}}
+	if _, err := quietLoop(t, Config{Provider: p, Tools: tools}).Run(context.Background(), userMsg("read it")); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.requests[1].Messages[2].Content; got != "(empty)" {
+		t.Errorf("%q", got)
+	}
+}
+
+// After the guardrail the conversation goes on, so every call in it needs its result.
+func TestTheGuardrailLeavesAWholeHistory(t *testing.T) {
+	tools := NewRegistry()
+	tools.MustRegister(echoTool("query", func(context.Context, json.RawMessage) (string, error) { return "", errors.New("no such column") }))
+	two := &model.Response{StopReason: model.StopToolUse, ToolCalls: []model.ToolCall{
+		{ID: "a", Name: "query", Input: json.RawMessage(`{"q":"x"}`)}, {ID: "b", Name: "query", Input: json.RawMessage(`{"q":"x"}`)}}}
+	res, err := quietLoop(t, Config{Provider: &scriptedProvider{responses: []*model.Response{two}}, Tools: tools}).Run(context.Background(), userMsg("go"))
+	if !errors.Is(err, ErrGuardrail) {
+		t.Fatal(err)
+	}
+	calls, results := 0, 0
+	for _, message := range res.Messages {
+		calls += len(message.ToolCalls)
+		if message.Role == model.RoleTool {
+			results++
+		}
+	}
+	if calls == 0 || calls != results {
+		t.Errorf("%d calls and %d results", calls, results)
+	}
+}
+
+func TestATimeIsStampedOnce(t *testing.T) {
+	at := time.Date(2026, 12, 27, 9, 30, 0, 0, time.UTC)
+	once := StampTime("finished 10 minutes ago", at)
+	if once != "[local time: Sun 2026-12-27 09:30 +00:00]\nfinished 10 minutes ago" || StampTime(once, at.Add(time.Hour)) != once {
+		t.Errorf("%q", once)
+	}
+}
