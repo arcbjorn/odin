@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/arcbjorn/odin/agent"
 	"github.com/arcbjorn/odin/model"
@@ -43,6 +44,7 @@ func TestAJobIsNotSilentByMistake(t *testing.T) {
 		"an answer":            {run: of(model.Response{Text: "All fine."}), says: "All fine.", never: "Weekly"},
 		"nothing to say":       {run: of(model.Response{Text: "NO_REPLY"})},
 		"cut off while silent": {run: of(model.Response{Text: "NO_REPLY", StopReason: model.StopLength})},
+		"an empty answer":      {run: of(model.Response{Text: " "}), says: "Weekly debrief failed: the model gave no answer", fails: true},
 		"no answer":            {run: of(model.Response{StopReason: model.StopLength}), says: "Weekly debrief: No answer: the model used all 16000 tokens"},
 		"half an answer":       {run: of(model.Response{Text: "First of", StopReason: model.StopLength}), says: "Weekly debrief: First of\n\n(Cut off here"},
 		"a failure":            {run: func(context.Context) (string, error) { return "", long }, says: "Weekly debrief failed: all 2 providers failed: xxx", fails: true},
@@ -72,5 +74,22 @@ func TestAJobIsNotSilentByMistake(t *testing.T) {
 	}
 	if err := deliver(t.Context(), log, "Weekly debrief", func(context.Context) (string, error) { return "", long }, nil); err == nil {
 		t.Error("without a gateway a failure is lost")
+	}
+}
+
+func TestAnInterruptedJobIsToldSo(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		prompt, err := buildJobPrompt(&profile.Runtime{}, sched.Job{Name: "Brief", Prompt: "Write it.", Again: again})
+		if err != nil || !strings.HasPrefix(prompt, "Write it.") || strings.Contains(prompt, "look before you write") != again {
+			t.Errorf("again=%t: %q, %v", again, prompt, err)
+		}
+	}
+}
+
+func TestMissedRunsAreNamed(t *testing.T) {
+	at := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+	got := missedRuns([]sched.Missed{{Job: "Weekly debrief", Due: at}, {Job: "Travel day", Due: at.Add(-8 * time.Hour), Interrupted: true}})
+	if got != "I was not running, so these did not come:\n- Weekly debrief, Sun 27 Dec 18:00\n- Travel day, Sun 27 Dec 10:00 (it had begun)" {
+		t.Errorf("%q", got)
 	}
 }
