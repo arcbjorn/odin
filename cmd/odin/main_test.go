@@ -78,7 +78,7 @@ enabled = true
 		Profile:  &profile.Profile{Dir: dir},
 		Location: time.UTC,
 	}
-	scheduler, err := buildScheduler(rt, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	scheduler, err := buildScheduler(rt, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
