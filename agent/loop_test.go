@@ -563,3 +563,34 @@ func TestLoopKeepsOneSessionPerConversation(t *testing.T) {
 		t.Fatalf("two conversations share an id: %v", ids)
 	}
 }
+
+// An answer that hit the limit says so, and an empty one leaves no empty message behind: some providers
+// refuse a conversation that has one.
+func TestAnAnswerThatWasCutOffSaysSo(t *testing.T) {
+	for text, want := range map[string]string{
+		"":        "No answer: the model used all 100 tokens it may write while it was still thinking.",
+		"Half a ": "Half a\n\n(Cut off here: the answer reached its limit of 100 tokens.)",
+		"\n \n":   "No answer: the model used all 100 tokens it may write while it was still thinking.",
+	} {
+		loop, err := New(Config{Provider: cutOffProvider(text), MaxTokens: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := loop.Run(context.Background(), []model.Message{{Role: model.RoleUser, Content: "go"}})
+		if err != nil || !result.CutOff || result.Text != want {
+			t.Errorf("%q becomes %+v, %v", text, result, err)
+			continue
+		}
+		last := result.Messages[len(result.Messages)-1]
+		if strings.TrimSpace(last.Content) == "" || strings.TrimSpace(text) != "" && last.Content != text {
+			t.Errorf("%q is remembered as %q", text, last.Content)
+		}
+	}
+}
+
+type cutOffProvider string
+
+func (cutOffProvider) Name() string { return "cut/off" }
+func (c cutOffProvider) Complete(context.Context, model.Request) (*model.Response, error) {
+	return &model.Response{Text: string(c), StopReason: model.StopLength}, nil
+}
