@@ -117,8 +117,11 @@ func backupNames(dir string) ([]string, error) {
 	for _, e := range entries {
 		name := e.Name()
 		// Match only our own backups so a stray file in the dir is never
-		// pruned or listed as a backup.
-		if !e.IsDir() && strings.HasPrefix(name, "db-") && strings.HasSuffix(name, ".sqlite") {
+		// pruned or listed as a backup. The date has to be one: a copy that
+		// somebody named db-before-upgrade.sqlite would sort as the newest, and
+		// the one just written would be removed in its place.
+		stamp := strings.TrimSuffix(strings.TrimPrefix(name, "db-"), ".sqlite")
+		if _, err := time.Parse(backupTimeFormat, stamp); err == nil && !e.IsDir() && name == "db-"+stamp+".sqlite" {
 			names = append(names, name)
 		}
 	}
