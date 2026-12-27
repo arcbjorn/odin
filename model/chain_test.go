@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -12,13 +13,15 @@ type fakeProvider struct {
 	name  string
 	err   error
 	calls int
+	// answersFrom is the first call that gets an answer in spite of err.
+	answersFrom int
 }
 
 func (f *fakeProvider) Name() string { return f.name }
 
 func (f *fakeProvider) Complete(context.Context, Request) (*Response, error) {
 	f.calls++
-	if f.err != nil {
+	if f.err != nil && (f.answersFrom == 0 || f.calls < f.answersFrom) {
 		return nil, f.err
 	}
 	return &Response{Text: "ok", Provider: f.name, StopReason: StopEndTurn}, nil
@@ -33,6 +36,7 @@ func quietChain(t *testing.T, providers ...Provider) *Chain {
 	if err != nil {
 		t.Fatalf("NewChain: %v", err)
 	}
+	c.pauses = nil
 	return c
 }
 
@@ -54,17 +58,74 @@ func TestChainFailsOverOnOutOfCredits(t *testing.T) {
 	}
 }
 
-// A 400 is our own malformed request. Every provider rejects it identically,
-// so the chain must surface it instead of laundering it through every leg.
-func TestChainAbortsOnNonRetryable(t *testing.T) {
-	primary := &fakeProvider{name: "grok", err: &Error{Provider: "grok", Status: 400, Message: "bad schema"}}
-	backup := &fakeProvider{name: "glm"}
-
-	if _, err := quietChain(t, primary, backup).Complete(context.Background(), Request{}); err == nil {
-		t.Fatal("expected non-retryable error to abort the chain")
+// A provider retires a model, or refuses a history that the others accept. That was the end of every
+// chat and every job, with a fallback that worked.
+func TestChainAsksTheNextAfterARefusal(t *testing.T) {
+	for _, status := range []int{400, 404, 413, 422} {
+		primary := &fakeProvider{name: "grok", err: &Error{Provider: "grok", Status: status, Message: "model not found"}}
+		backup := &fakeProvider{name: "glm"}
+		chain := quietChain(t, primary, backup)
+		for range 2 {
+			if response, err := chain.Complete(context.Background(), Request{}); err != nil || response.Provider != "glm" {
+				t.Fatalf("http %d: %+v, %v", status, response, err)
+			}
+		}
+		// What it refuses is one request. The next conversation may be fine.
+		if primary.calls != 2 || chain.Status()["grok"] != "ok" {
+			t.Errorf("http %d: asked %d times, and it is %q", status, primary.calls, chain.Status()["grok"])
+		}
 	}
-	if backup.calls != 0 {
-		t.Fatalf("backup should not be tried on a 400, got %d calls", backup.calls)
+}
+
+// For five minutes after an outage nobody was asked, and the error had no reason in it.
+func TestChainAsksThoseThatCoolDownWhenNobodyElseAnswers(t *testing.T) {
+	a := &fakeProvider{name: "a", err: &Error{Provider: "a", Status: 503, Message: "gateway is down"}}
+	b := &fakeProvider{name: "b", err: &Error{Provider: "b", Status: 429, Message: "limit reached"}}
+	chain := quietChain(t, a, b)
+	for range 2 {
+		_, err := chain.Complete(context.Background(), Request{})
+		if err == nil || !strings.Contains(err.Error(), "gateway is down") || !strings.Contains(err.Error(), "limit reached") {
+			t.Fatalf("%v", err)
+		}
+	}
+	a.err = nil
+	if response, err := chain.Complete(context.Background(), Request{}); err != nil || response.Provider != "a" {
+		t.Fatalf("it works again, and nobody noticed: %+v, %v", response, err)
+	}
+}
+
+// A gateway that restarts is gone for seconds. The conversation waits for it.
+func TestChainWaitsForAShortOutage(t *testing.T) {
+	down := &Error{Provider: "a", Status: 503, Message: "connection refused"}
+	for name, test := range map[string]struct {
+		err        error
+		calls      int
+		thenAnswer bool
+	}{
+		"it comes back":      {err: down, calls: 2, thenAnswer: true},
+		"it stays away":      {err: down, calls: 3},
+		"a limit is reached": {err: &Error{Status: 429}, calls: 1},
+		"a refusal":          {err: &Error{Status: 400}, calls: 1},
+	} {
+		provider := &fakeProvider{name: "a", err: test.err}
+		if test.thenAnswer {
+			provider.answersFrom = 2
+		}
+		chain := quietChain(t, provider)
+		chain.pauses = []time.Duration{time.Millisecond, time.Millisecond}
+		_, err := chain.Complete(context.Background(), Request{})
+		if provider.calls != test.calls || (err == nil) != test.thenAnswer {
+			t.Errorf("%s: asked %d times, %v", name, provider.calls, err)
+		}
+	}
+
+	// Somebody who gives up is not held.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	chain := quietChain(t, &fakeProvider{name: "a", err: down})
+	chain.pauses = []time.Duration{time.Hour}
+	if _, err := chain.Complete(ctx, Request{}); err == nil || !strings.Contains(err.Error(), "connection refused") {
+		t.Errorf("%v", err)
 	}
 }
 
