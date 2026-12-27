@@ -13,8 +13,21 @@ func TestOnlyOpenCodeGetsASessionHeader(t *testing.T) {
 		"https://example.com/https://opencode.ai": "",
 		"": "",
 	} {
-		if got := sessionHeaderFor(url); got != want {
+		if got := sessionHeaderFor("other", url); got != want {
 			t.Errorf("%q gets the header %q, want %q", url, got, want)
+		}
+	}
+}
+
+// Behind a gateway the address says nothing about who answers in the end.
+func TestSessionHeaderBehindAGateway(t *testing.T) {
+	const gateway = "http://models.example.internal:7470/opencode-go/zen/go/v1"
+	for name, want := range map[string]string{
+		"opencode-go": "x-opencode-session", "opencode-zen": "x-opencode-session", "opencode": "x-opencode-session",
+		"deepseek": "", "": "",
+	} {
+		if got := sessionHeaderFor(name, gateway); got != want {
+			t.Errorf("provider %q sends %q, want %q", name, got, want)
 		}
 	}
 }
