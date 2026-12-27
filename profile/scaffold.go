@@ -108,7 +108,7 @@ max_affected_rows = 100
 
 [agent]
 max_turns = 20
-max_tokens = 4096
+max_tokens = 16000
 effort = "high"
 
 # Set model to whatever your key can call. gpt-5.6-terra is the balanced
