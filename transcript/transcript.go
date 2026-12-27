@@ -6,7 +6,8 @@
 //
 // Two readers: the agent, through the recall tool (full-text search), and the
 // gateway, which rebuilds a chat's recent history from it after a restart so
-// a redeploy does not amputate a conversation mid-thought.
+// a redeploy does not amputate a conversation mid-thought. For the same reason
+// it knows which messages wait for an answer.
 package transcript
 
 import (
@@ -37,6 +38,8 @@ const (
 	SourceVoice  = "voice"  // a voice note, transcribed
 	SourceOutbox = "outbox" // a retried delivery of queued job output
 	SourceFlush  = "flush"  // the archival turn's own output (never sent)
+
+	SourceCommand = "command" // /new and the like, and what the gateway answered
 )
 
 // JobSource labels a scheduled job's delivery, e.g. "job:Morning brief".
@@ -44,14 +47,24 @@ func JobSource(name string) string { return "job:" + name }
 
 // Entry is one recorded message.
 type Entry struct {
-	ID        int64
-	At        time.Time // UTC
-	ChatID    int64
-	Role      string
-	Source    string
-	Text      string
-	MessageID int64 // Telegram message id when known
+	ID     int64
+	At     time.Time // UTC
+	ChatID int64
+	Role   string
+	Source string
+	Text   string
+	// MessageID is Telegram's id of a message of the user when known. For an
+	// answer it is the id of the message that is answered.
+	MessageID int64
+
+	// Waits says that a message of the user is not answered. Attempts is how often
+	// somebody has begun to, and Steps what was done in those that did not get there.
+	Waits    bool
+	Attempts int
+	Steps    string
 }
+
+const columns = `id, at, chat_id, role, source, text, message_id, waits, attempts, steps`
 
 // Store is the SQLite-backed transcript.
 type Store struct {
@@ -88,8 +101,26 @@ func Open(path string, loc *time.Location) (*Store, error) {
 		`CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
 			INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
 		END`,
+		`CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF text ON messages BEGIN
+			INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+			INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+		END`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("init transcript: %w", err)
+		}
+	}
+	// Columns that came later. In what an older version wrote, nothing waits.
+	for name, kind := range map[string]string{
+		"waits": "INTEGER NOT NULL DEFAULT 0", "attempts": "INTEGER NOT NULL DEFAULT 0", "steps": "TEXT NOT NULL DEFAULT ''",
+	} {
+		_, err := db.Exec(`ALTER TABLE messages ADD COLUMN ` + name + ` ` + kind)
+		// It fails when the column is there, which another process can have added just now.
+		if known := 0; err != nil && db.QueryRow(`SELECT count(*) FROM pragma_table_info('messages') WHERE name = ?`, name).Scan(&known) == nil && known == 1 {
+			err = nil
+		}
+		if err != nil {
 			db.Close()
 			return nil, fmt.Errorf("init transcript: %w", err)
 		}
@@ -101,7 +132,8 @@ func Open(path string, loc *time.Location) (*Store, error) {
 func (s *Store) Close() error { return s.db.Close() }
 
 // Record appends one message. An empty text is not recorded: nothing was
-// said, and a blank row would only pad the search index.
+// said, and a blank row would only pad the search index. With an answer, the
+// message that it answers waits no longer.
 func (s *Store) Record(ctx context.Context, e Entry) error {
 	text := strings.TrimSpace(e.Text)
 	if text == "" {
@@ -111,13 +143,82 @@ func (s *Store) Record(ctx context.Context, e Entry) error {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO messages (at, chat_id, role, source, text, message_id) VALUES (?, ?, ?, ?, ?, ?)`,
-		at.UTC().Format(time.RFC3339), e.ChatID, e.Role, e.Source, text, e.MessageID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("record transcript: %w", err)
 	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO messages (at, chat_id, role, source, text, message_id, waits) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		at.UTC().Format(time.RFC3339), e.ChatID, e.Role, e.Source, text, e.MessageID, e.Waits); err != nil {
+		return fmt.Errorf("record transcript: %w", err)
+	}
+	if e.Role == RoleAssistant && e.MessageID != 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET waits = 0 WHERE `+question, e.ChatID, e.MessageID); err != nil {
+			return fmt.Errorf("record transcript: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// question matches a message of the user by the chat and Telegram's id.
+const question = `chat_id = ? AND message_id = ? AND role = '` + RoleUser + `'`
+
+// Answered says that a message waits no longer, although no answer is recorded yet: it is on its way.
+func (s *Store) Answered(ctx context.Context, chatID, messageID int64) error {
+	return s.update(ctx, `waits = 0`, chatID, messageID)
+}
+
+// Begun counts an attempt to answer a message.
+func (s *Store) Begun(ctx context.Context, chatID, messageID int64) error {
+	return s.update(ctx, `attempts = attempts + 1`, chatID, messageID)
+}
+
+// Done notes what the tools did for a message in an attempt that did not get to an answer.
+func (s *Store) Done(ctx context.Context, chatID, messageID int64, steps string) error {
+	return s.update(ctx, `steps = trim(steps || char(10) || ?, char(10))`, chatID, messageID, strings.TrimSpace(steps))
+}
+
+// Heard replaces what was recorded of a voice note when it arrived with what is said in it.
+func (s *Store) Heard(ctx context.Context, chatID, messageID int64, text string) error {
+	return s.update(ctx, `text = ?`, chatID, messageID, text)
+}
+
+func (s *Store) update(ctx context.Context, set string, chatID, messageID int64, values ...any) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE messages SET `+set+` WHERE `+question, append(values, chatID, messageID)...); err != nil {
+		return fmt.Errorf("update transcript: %w", err)
+	}
 	return nil
+}
+
+// Received returns the ids of all messages of the user in a chat since a time.
+func (s *Store) Received(ctx context.Context, chatID int64, since time.Time) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id FROM messages WHERE role = '`+RoleUser+`' AND chat_id = ? AND at >= ?`,
+		chatID, since.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// Waiting returns a chat's messages since a time that are not answered, oldest first.
+func (s *Store) Waiting(ctx context.Context, chatID int64, since time.Time) ([]Entry, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+columns+` FROM messages WHERE waits = 1 AND chat_id = ? AND at >= ? ORDER BY id`,
+		chatID, since.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scan(rows)
 }
 
 // Recent returns a chat's messages since a time, oldest first, capped at
@@ -128,7 +229,7 @@ func (s *Store) Recent(ctx context.Context, chatID int64, since time.Time, limit
 	if limit <= 0 {
 		limit = 200
 	}
-	q := `SELECT id, at, chat_id, role, source, text, message_id FROM messages WHERE chat_id = ? AND at >= ?`
+	q := `SELECT ` + columns + ` FROM messages WHERE chat_id = ? AND at >= ?`
 	args := []any{chatID, since.UTC().Format(time.RFC3339)}
 	if len(sources) > 0 {
 		q += ` AND source IN (` + strings.TrimRight(strings.Repeat("?,", len(sources)), ",") + `)`
@@ -166,7 +267,7 @@ func (s *Store) Search(ctx context.Context, query string, since time.Time, limit
 		limit = 20
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT m.id, m.at, m.chat_id, m.role, m.source, m.text, m.message_id
+		`SELECT m.id, m.at, m.chat_id, m.role, m.source, m.text, m.message_id, m.waits, m.attempts, m.steps
 		 FROM messages_fts f JOIN messages m ON m.id = f.rowid
 		 WHERE messages_fts MATCH ? AND m.at >= ?
 		 ORDER BY m.id DESC LIMIT ?`,
@@ -197,7 +298,7 @@ func scan(rows *sql.Rows) ([]Entry, error) {
 	for rows.Next() {
 		var e Entry
 		var at string
-		if err := rows.Scan(&e.ID, &at, &e.ChatID, &e.Role, &e.Source, &e.Text, &e.MessageID); err != nil {
+		if err := rows.Scan(&e.ID, &at, &e.ChatID, &e.Role, &e.Source, &e.Text, &e.MessageID, &e.Waits, &e.Attempts, &e.Steps); err != nil {
 			return nil, err
 		}
 		if t, err := time.Parse(time.RFC3339, at); err == nil {
