@@ -222,3 +222,30 @@ func TestRestoreRemovesStaleSidecars(t *testing.T) {
 		t.Fatalf("restored db unreadable: %d rows", got)
 	}
 }
+
+// A copy with a name of its own sorted as the newest, and the backup just written was removed instead.
+func TestPruningKeepsTheNewBackupAndForeignCopies(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db.sqlite")
+	seedDB(t, path)
+	backups := filepath.Join(dir, "backups")
+	if err := os.MkdirAll(backups, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	own := filepath.Join(backups, "db-before-upgrade.sqlite")
+	if err := os.WriteFile(own, []byte("made by hand"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	written, err := Backup(path, backups, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{written, own} {
+		if _, err := os.Stat(file); err != nil {
+			t.Error(err)
+		}
+	}
+	if listed, err := ListBackups(backups); err != nil || len(listed) != 1 || listed[0] != written {
+		t.Errorf("%v, %v", listed, err)
+	}
+}
