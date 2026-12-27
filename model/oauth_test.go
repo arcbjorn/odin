@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -108,4 +110,96 @@ func readBody(t *testing.T, req *http.Request) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+// The provider replaces the refresh token before the answer arrives. If nobody keeps the new one,
+// because the request was given up or the disk is full, the login is lost.
+func TestARenewedLoginIsNotLost(t *testing.T) {
+	start := func(t *testing.T) (*OAuthSource, *int) {
+		path := t.TempDir() + "/provider.json"
+		if err := writeToken(path, &OAuthToken{AccessToken: "old", RefreshToken: "refresh-1", ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+		source, asked := NewOAuthSource(OAuthConfig{Path: path, ClientID: "client", TokenURL: "https://auth.test/token"}), 0
+		source.http = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+			asked++
+			return jsonResponse(http.StatusOK, `{"access_token":"new","refresh_token":"refresh-2","expires_in":3600}`), nil
+		})}
+		return source, &asked
+	}
+
+	source, _ := start(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := source.Token(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := readToken(source.path); err != nil || stored.RefreshToken != "refresh-2" {
+		t.Errorf("the request was given up: %+v, %v", stored, err)
+	}
+
+	// The directory cannot be written to. What is on disk is a refresh token that was redeemed.
+	source, asked := start(t)
+	dir := filepath.Dir(source.path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	if os.Getuid() == 0 {
+		t.Skip("root can always write")
+	}
+	unlocked := func() (*OAuthToken, error) { source.mu.Lock(); defer source.mu.Unlock(); return source.stored() }
+	old, err := unlocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewed, err := source.renew(context.Background(), old); err != nil || renewed.AccessToken != "new" || *asked != 1 {
+		t.Fatalf("%+v after %d renewals, %v", renewed, *asked, err)
+	}
+	if tok, err := unlocked(); err != nil || tok.RefreshToken != "refresh-2" {
+		t.Errorf("the next renewal would use %+v, %v", tok, err)
+	}
+	// And once more: on disk is still the first one.
+	if _, err := source.renew(context.Background(), &OAuthToken{RefreshToken: "refresh-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := unlocked(); err != nil || tok != source.cached {
+		t.Errorf("after two failures it would use %+v, %v", tok, err)
+	}
+	// There is space again.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unlocked(); err != nil {
+		t.Fatal(err)
+	}
+	if onDisk, err := readToken(source.path); err != nil || onDisk.RefreshToken != "refresh-2" {
+		t.Errorf("on disk is %+v, %v", onDisk, err)
+	}
+
+	// A new login by the user counts more than what could not be stored.
+	source.unsaved = &unsavedToken{token: &OAuthToken{RefreshToken: "refresh-3"}, onDisk: "refresh-1"}
+	if tok, err := unlocked(); err != nil || tok.RefreshToken != "refresh-2" {
+		t.Errorf("%+v, %v", tok, err)
+	}
+}
+
+func TestTheReasonOfARefusedRenewal(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"error":"invalid_grant"}`:                            "invalid_grant",
+		`{"error":"invalid_grant","error_description":"gone"}`: "gone",
+		`{"error":{"message":"already used","code":"reused"}}`: "already used",
+		`{"error":{"code":"refresh_token_reused"}}`:            "refresh_token_reused",
+	} {
+		source := NewOAuthSource(OAuthConfig{Path: t.TempDir() + "/p.json", TokenURL: "https://auth.test/token"})
+		source.http = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusUnauthorized, body), nil
+		})}
+		if _, err := source.refresh(context.Background(), "r"); err == nil || !strings.Contains(err.Error(), ": "+want+":") {
+			t.Errorf("%s: %v", body, err)
+		}
+	}
 }
