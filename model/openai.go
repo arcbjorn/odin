@@ -157,14 +157,10 @@ type oaiError struct {
 // Complete runs one inference call, retrying once without the reasoning hint
 // if the model turns out to reject it.
 func (o *OpenAI) Complete(ctx context.Context, req Request) (*Response, error) {
-	resp, err := o.complete(ctx, req)
-	if err != nil && o.effort.retryWithout(req.Effort, err) {
-		return o.complete(ctx, req)
-	}
-	return resp, err
+	return o.effort.run(req.Effort, func(effort string) (*Response, error) { return o.complete(ctx, req, effort) })
 }
 
-func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
+func (o *OpenAI) complete(ctx context.Context, req Request, effort string) (*Response, error) {
 	body := oaiRequest{
 		Model:     o.model,
 		MaxTokens: req.MaxTokens,
@@ -172,7 +168,7 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 		Stream:    true,
 	}
 	body.StreamOptions.IncludeUsage = true
-	body.ReasoningEffort = o.effort.resolve(req.Effort)
+	body.ReasoningEffort = effort
 
 	// System goes first and stays byte-identical across turns so the provider's
 	// prompt cache can hit on it. Volatile data belongs in the last user turn.
@@ -205,6 +201,9 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 			c.Function.Name = tc.Name
 			c.Function.Arguments = string(tc.Input)
 			om.ToolCalls = append(om.ToolCalls, c)
+		}
+		if len(om.ToolCalls) > 0 && len(om.ReasoningContent) == 0 && wantsReasoning(o.model) {
+			om.ReasoningContent = json.RawMessage(`""`)
 		}
 		body.Messages = append(body.Messages, om)
 	}
@@ -249,25 +248,23 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 	}
 	defer resp.close()
 
-	payload, err := resp.read()
-	if err != nil {
-		return nil, &Error{Provider: o.provider, Status: 503, Message: err.Error()}
-	}
+	payload, broken := resp.read(chatDone)
 
 	// A refusal comes in one piece, and so does the answer of a provider that does not stream.
 	var parsed oaiResponse
-	if resp.streams() && resp.StatusCode == http.StatusOK {
-		whole, err := projectChatStream(payload)
+	if resp.streamed(payload) && resp.StatusCode == http.StatusOK {
+		all, err := projectChatStream(payload)
+		if err != nil && broken != nil {
+			return nil, &Error{Provider: o.provider, Status: 503, Message: broken.Error()}
+		}
 		if err != nil {
 			return nil, &Error{Provider: o.provider, Status: 502, Message: err.Error()}
 		}
-		parsed = *whole
+		parsed = *all
+	} else if broken != nil {
+		return nil, &Error{Provider: o.provider, Status: 503, Message: broken.Error()}
 	} else if err := json.Unmarshal(payload, &parsed); err != nil {
-		return nil, &Error{
-			Provider: o.provider,
-			Status:   resp.StatusCode,
-			Message:  fmt.Sprintf("invalid json: %s", truncate(string(payload), 200)),
-		}
+		return nil, unreadable(o.provider, resp.StatusCode, payload)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -282,9 +279,13 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 	}
 
 	choice := parsed.Choices[0]
+	stop, err := mapFinishReason(choice.FinishReason)
+	if err != nil {
+		return nil, &Error{Provider: o.provider, Status: 502, Message: err.Error()}
+	}
 	out := &Response{
 		Text:       choice.Message.Content,
-		StopReason: mapFinishReason(choice.FinishReason),
+		StopReason: stop,
 		Model:      o.model,
 		Provider:   o.provider,
 		RateLimit:  parseRateLimitHeaders(resp.Header, o.provider),
@@ -318,21 +319,43 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 		})
 	}
 	// Some providers return tool calls with finish_reason "stop". Trust the
-	// presence of calls over the label, or the agent loop would end early.
-	if len(out.ToolCalls) > 0 {
+	// presence of calls over the label, or the agent loop would end early. Not
+	// over the token limit: then the last call is half written.
+	if len(out.ToolCalls) > 0 && out.StopReason != StopLength {
 		out.StopReason = StopToolUse
 	}
-	return out, nil
+	return whole(out)
 }
 
-func mapFinishReason(r string) string {
+// wantsReasoning reports whether the model refuses a history in which a message with a
+// tool call does not say what was thought before it. Such a message comes from another
+// model, which had taken over for a while, or from one that thought nothing. An empty
+// text is enough (tried with deepseek-v4-pro on 2026-12-27).
+func wantsReasoning(model string) bool {
+	return strings.Contains(strings.ToLower(model), "deepseek")
+}
+
+// unreadable is an answer that is no JSON. With a status of success it is still a failure of
+// the provider, or of a proxy before it.
+func unreadable(provider string, status int, payload []byte) *Error {
+	if status == http.StatusOK {
+		status = http.StatusBadGateway
+	}
+	return &Error{Provider: provider, Status: status, Message: "invalid json: " + truncate(string(payload), 200)}
+}
+
+// mapFinishReason returns an error for the reasons with which a provider says that it gave up,
+// so that half an answer does not pass for a whole one.
+func mapFinishReason(r string) (string, error) {
 	switch r {
 	case "tool_calls", "function_call":
-		return StopToolUse
+		return StopToolUse, nil
 	case "length":
-		return StopLength
+		return StopLength, nil
+	case "insufficient_system_resource", "network_error", "error", "content_filter", "sensitive":
+		return "", fmt.Errorf("the provider broke the answer off: %s", r)
 	default:
-		return StopEndTurn
+		return StopEndTurn, nil
 	}
 }
 
