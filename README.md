@@ -14,7 +14,9 @@ ever-growing surface, and a scheduler that can't pollute the model's context.
   in dev.
 - **Provider fallback chain.** Try providers in order; every call restarts from
   the primary, so a recovered primary is used again instead of sticking on a
-  fallback.
+  fallback. An answer with nothing in it counts as a failure.
+- **A restart loses nothing.** Answers and jobs that are nearly done get the
+  time. What is left is taken up at the next start, or reported.
 - **Profiles.** Each agent is a directory (persona, tools, jobs, domain data).
   A tool absent from the allowlist is never constructed — it cannot be called.
 - **In-process scheduler.** Cron jobs fire on the profile's runtime timezone,
@@ -136,7 +138,8 @@ token_env = "AGENTIC_GIT_TOKEN"
 The `recall` toolset searches the gateway transcript — every message in and
 out, recorded in `state/transcript.sqlite` with FTS5 — so "what did I tell
 you about X" is a lookup, not a guess. The same store restores each chat's
-recent conversation after a restart, and `odin transcript --profile NAME
+recent conversation after a restart, answers what a restart interrupted, and
+`odin transcript --profile NAME
 --since 7d [--search WORDS]` prints it for the operator. A conversation that
 goes idle past the session TTL (or is cleared with `/new`) first gets one
 silent archival turn, in which the agent writes down anything worth keeping
@@ -180,10 +183,9 @@ belongs in `config.toml`: `api_key`, `token`, `secret`, and an `echo`-ed
 
 **Reasoning effort:** `[agent].effort` is the profile default; `effort` on a
 provider overrides it, because one level rarely fits a chain of different model
-families. If a model answers the hint with HTTP 400, the transport drops it and
-retries once, then stops sending it — without that, a `/model` switch onto a
-non-reasoning model would fail every turn, since the chain treats 400 as a
-malformed request of our own making and aborts rather than falling back.
+families. If a model answers the hint with HTTP 400, the transport repeats the
+request without it, and stops sending it if that helped — without that, a
+`/model` switch onto a non-reasoning model would never use that model.
 
 **Subscription auth:** providers can authenticate with a plan instead of a
 metered key via device-code OAuth — `xai`, `codex`, `claude`, `minimax`. Set
@@ -304,14 +306,36 @@ an outage meant the tokens were spent, the output was gone, `odin status` said
 silent job failure — had nothing to alert on.
 
 Keeping the text is the cheap half. Undelivered output goes to
-`state/outbox.json` and is retried on the gateway's next poll, so a blip costs
+`state/outbox.json` and is retried with growing pauses, so a blip costs
 a late message rather than the model's work. Only the chunks that never landed
 are re-sent, entries survive a restart, and anything delivered more than a few
 minutes late is labelled with how late it is — a brief that arrives hours after
 its window must not read as if it were written just now. The queue is bounded
-by size, attempts, and age; past a day, delivering is the wrong outcome and the
-entry is dropped with an error in the log. Interactive replies are never
-queued: you are there, and you will just ask again.
+by size and age; past a day, delivering is the wrong outcome and the
+entry is dropped with an error in the log. Answers in a chat are kept the same
+way: the work is done, and the agent believes that you know the result.
+
+A job that fails, or whose answer was cut off or empty, says so in the chat.
+Silence always means that it had nothing to say.
+
+### Stopping and starting
+
+On `SIGTERM` nothing new begins, and what is being worked on may go on for
+`--grace` (20 seconds). Set it below the time after which your supervisor kills
+the process. What is not done by then:
+
+- **A message** is answered at the next start, if it is less than an hour old.
+  The agent is told that it was interrupted and which steps had run. After a
+  second interruption it is left, because it may be the message that ends the
+  process.
+- **A job** runs again under the same conditions. So does one that was due while
+  the process was away. One that is more than an hour late is reported instead.
+
+### Commands in a chat
+
+`/new` clears the conversation. What you sent before it is still answered. `/stop`
+ends the answer that is being worked on and says what was already done; after ten
+minutes that happens by itself. `/model` is described above.
 
 ## Deploy
 
@@ -356,7 +380,8 @@ docker run --read-only --tmpfs /tmp --cap-drop ALL \
 ```
 
 A profile with the `shell` toolset needs something to call. `ghcr.io/arcbjorn/odin:shell` is the
-same binary on Alpine with `curl`, `jq` and `psql`.
+same binary on Alpine with `curl`, `jq` and `psql`. Commands do not see the credentials that
+`config.toml` names. Any other variable of the container is there for them.
 
 - `/etc/odin/profiles/NAME` is the profile, read-only: `config.toml`, the system
   files, `skills/`, `jobs/`, `migrations/`.
