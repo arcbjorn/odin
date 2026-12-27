@@ -238,10 +238,12 @@ func Build(p *Profile, log *slog.Logger) (*Runtime, error) {
 	}
 
 	if p.HasToolset("shell") {
-		// A read-only ops primitive whose safety is the OS user it runs as, not
-		// application logic. See tools.Shell. Enable it only for a profile whose
-		// service user is confined (unprivileged, read-only kubeconfig).
-		if err := rt.Tools.Register(tools.NewShell(tools.ShellConfig{}).Tool()); err != nil {
+		// Its safety is what the process runs in, not application logic. See
+		// tools.Shell. Enable it only for a profile that is confined.
+		if err := tools.ShieldProcess(); err != nil {
+			log.Warn("commands of the shell tool can read the environment of this process", "error", err)
+		}
+		if err := rt.Tools.Register(tools.NewShell(tools.ShellConfig{Hide: ownCredentials(p)}).Tool()); err != nil {
 			rt.Close()
 			return nil, err
 		}
@@ -285,8 +287,19 @@ func Build(p *Profile, log *slog.Logger) (*Runtime, error) {
 	return rt, nil
 }
 
-// buildWeb assembles the web toolset. Search is only wired when a backend URL
-// is configured — an absent capability beats one that always errors.
+// ownCredentials names the environment variables with the credentials that Odin itself uses. A
+// variable that no table of config.toml names is there for the commands of the shell tool.
+func ownCredentials(p *Profile) []string {
+	names := []string{p.Config.Telegram.TokenEnv, p.Config.Git.TokenEnv, p.Config.Web.ReaderKeyEnv, p.Config.Transcribe.APIKeyEnv}
+	for _, provider := range p.Config.Providers {
+		names = append(names, provider.APIKeyEnv)
+	}
+	for _, registry := range p.Config.ToolRegs {
+		names = append(names, registry.TokenEnv)
+	}
+	return names
+}
+
 // BuildTranscriber resolves the [transcribe] table; nil when unset.
 func BuildTranscriber(p *Profile) (*model.Transcriber, error) {
 	c := p.Config.Transcribe
@@ -318,6 +331,8 @@ func buildGit(p *Profile, location *time.Location) (*tools.Git, error) {
 	return tools.NewGit(tools.GitConfig{BaseURL: api, Token: token, Location: location})
 }
 
+// buildWeb assembles the web toolset. Search is only wired when a backend URL
+// is configured — an absent capability beats one that always errors.
 func buildWeb(p *Profile, log *slog.Logger) (*tools.Web, error) {
 	cfg := tools.WebConfig{ReaderURL: p.Config.Web.ReaderURL}
 
@@ -429,9 +444,7 @@ func buildProviderWith(p *Profile, sources map[string]model.TokenSource, log *sl
 		providers = append(providers, provider)
 	}
 
-	if len(providers) == 1 {
-		return providers[0], nil
-	}
+	// Also a single one: the chain waits for it when it is gone for a moment.
 	return model.NewChain(model.ChainConfig{Providers: providers, Logger: log})
 }
 
