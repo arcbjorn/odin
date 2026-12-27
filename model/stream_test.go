@@ -179,3 +179,44 @@ func TestOnlySilenceEndsAnAnswer(t *testing.T) {
 		t.Errorf("after %s: %v", time.Since(begin), err)
 	}
 }
+
+// An answer that has ended is a whole one, whatever happens to the connection after it.
+func TestWhatComesAfterTheEndDoesNotMatter(t *testing.T) {
+	stays := func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	breaks := func(w http.ResponseWriter, _ *http.Request) { panic(http.ErrAbortHandler) }
+	for name, test := range map[string]struct {
+		kind, body string
+		then       func(http.ResponseWriter, *http.Request)
+		fails      bool
+	}{
+		"the connection stays open": {"text/event-stream", ends + "\n\n" + done + "\n\n", stays, false},
+		"it breaks after the end":   {"text/event-stream", ends + "\n\n" + done + "\n\n", breaks, false},
+		"it breaks before [DONE]":   {"text/event-stream", ends + "\n\n", breaks, false},
+		"it breaks in the middle":   {"text/event-stream", says + "\n\n", breaks, true},
+		"a stream without a type":   {"", ends + "\n\n" + done + "\n\n", nil, false},
+		"a stream called json":      {"application/json", ": wait\n\n" + ends + "\n\n" + done + "\n\n", nil, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header()["Content-Type"] = []string{test.kind}
+			fmt.Fprint(w, test.body)
+			w.(http.Flusher).Flush()
+			if test.then != nil {
+				test.then(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		begin := time.Now()
+		response, err := streamed(t, 2*time.Second, server)
+		if (err != nil) != test.fails || (err == nil && response.Text != "1") {
+			t.Errorf("%s: %+v, %v", name, response, err)
+		}
+		if took := time.Since(begin); took > time.Second {
+			t.Errorf("%s: it took %s", name, took)
+		}
+	}
+}
