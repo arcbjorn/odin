@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -22,6 +21,7 @@ type Responses struct {
 	baseURL  string
 	tokens   TokenSource
 	http     *http.Client
+	silence  time.Duration
 	codex    bool
 	xai      bool
 	effort   effortState
@@ -35,22 +35,24 @@ type ResponsesConfig struct {
 	Codex    bool
 	XAI      bool
 	// Effort overrides the profile-wide reasoning level for this provider.
-	Effort  string
+	Effort string
+	// Timeout is how long the provider may be silent, see defaultSilence.
 	Timeout time.Duration
 	Logger  *slog.Logger
 }
 
 func NewResponses(cfg ResponsesConfig) *Responses {
-	timeout := cfg.Timeout
-	if timeout == 0 {
-		timeout = 120 * time.Second
+	silence := cfg.Timeout
+	if silence == 0 {
+		silence = defaultSilence
 	}
 	return &Responses{
 		provider: cfg.Provider,
 		model:    cfg.Model,
 		baseURL:  strings.TrimRight(cfg.BaseURL, "/"),
 		tokens:   cfg.Tokens,
-		http:     &http.Client{Timeout: timeout},
+		http:     &http.Client{},
+		silence:  silence,
 		codex:    cfg.Codex,
 		xai:      cfg.XAI,
 		// xAI's Responses endpoint has no reasoning field at all, so the hint
@@ -222,7 +224,7 @@ func (r *Responses) complete(ctx context.Context, req Request) (*Response, error
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
-	resp, err := doTokenRequest(ctx, r.http, r.tokens, func(token string) (*http.Request, error) {
+	resp, err := ask(ctx, r.http, r.silence, r.tokens, func(ctx context.Context, token string) (*http.Request, error) {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, r.baseURL+"/responses", bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
@@ -242,8 +244,8 @@ func (r *Responses) complete(ctx context.Context, req Request) (*Response, error
 		}
 		return nil, &Error{Provider: r.provider, Status: 503, Message: err.Error()}
 	}
-	defer resp.Body.Close()
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	defer resp.close()
+	payload, err := resp.read()
 	if err != nil {
 		return nil, &Error{Provider: r.provider, Status: 503, Message: err.Error()}
 	}
