@@ -1,11 +1,15 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/arcbjorn/odin/agent"
@@ -16,21 +20,22 @@ import (
 //
 // It is a deliberately thin primitive: `sh -c <command>`, a timeout, and an
 // output cap. It contains no allowlist and no command parsing on purpose. The
-// security boundary is the operating system and Kubernetes RBAC — this toolset
-// is meant to run as an unprivileged service user whose host filesystem view
-// and kubeconfig are read-only. Encoding "safe commands" in application logic
-// is brittle and gives a false sense of safety. The service account refuses
-// cluster writes, while systemd limits host writes to explicitly owned paths.
-// Network side effects are not prevented, so the profile prompt must still
-// prohibit mutating commands.
+// security boundary is what the process runs in: an unprivileged user in a
+// container with a network policy and read-only credentials. Encoding "safe
+// commands" in application logic is brittle and gives a false sense of safety.
 //
-// It follows that this toolset must only ever be enabled for a profile whose
-// service user is suitably confined. Enabling it for a user with write access
-// would hand the model that access.
+// It follows that this toolset must only ever be enabled for a profile that is
+// confined like that. Enabling it for one with write access would hand the
+// model that access.
+//
+// What a command reads can have been written by a stranger, as in the log of a
+// web server, and talk the model into something. So Odin's own credentials are
+// kept from it: see Hide and ShieldProcess.
 type Shell struct {
 	timeout    time.Duration
 	maxTimeout time.Duration
 	maxOutput  int
+	hide       map[string]bool
 }
 
 // ShellConfig configures the shell toolset.
@@ -43,6 +48,9 @@ type ShellConfig struct {
 	// MaxOutput caps combined stdout+stderr in bytes; longer output is
 	// truncated so a chatty command cannot blow the context window.
 	MaxOutput int
+	// Hide names environment variables that commands do not get: the credentials
+	// Odin itself works with.
+	Hide []string
 }
 
 // NewShell builds the shell toolset with sane defaults.
@@ -56,7 +64,11 @@ func NewShell(cfg ShellConfig) *Shell {
 	if cfg.MaxOutput <= 0 {
 		cfg.MaxOutput = 96 << 10
 	}
-	return &Shell{timeout: cfg.Timeout, maxTimeout: cfg.MaxTimeout, maxOutput: cfg.MaxOutput}
+	hide := make(map[string]bool, len(cfg.Hide))
+	for _, name := range cfg.Hide {
+		hide[name] = true
+	}
+	return &Shell{timeout: cfg.Timeout, maxTimeout: cfg.MaxTimeout, maxOutput: cfg.MaxOutput, hide: hide}
 }
 
 // Tool returns the single shell tool.
@@ -64,11 +76,9 @@ func (s *Shell) Tool() agent.Tool {
 	return agent.Tool{
 		Def: model.Tool{
 			Name: "shell",
-			Description: "Run a shell command for read-only inspection and return combined stdout+stderr. " +
-				"Use for cluster and host inspection: kubectl get/describe/logs, journalctl, " +
-				"df, free, systemctl status, git log/diff. Kubernetes RBAC and systemd confinement " +
-				"protect cluster and host state, but do not make every network or agent-owned path " +
-				"read-only. Investigate and report; do not attempt to change state.",
+			Description: "Run a shell command for inspection and return combined stdout+stderr. " +
+				"The skills say what can be asked with it and how. " +
+				"Investigate and report; do not attempt to change state.",
 			Schema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -115,14 +125,28 @@ func (s *Shell) handle(ctx context.Context, raw json.RawMessage) (string, error)
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, "sh", "-c", cmdline)
-	// Without this, a command whose child keeps the output pipe open (a bare
-	// `sleep` forked by the shell, a backgrounded process) leaves
-	// CombinedOutput blocked long after the context deadline killed the shell.
-	// WaitDelay forces the pipes closed shortly after cancellation.
+	cmd.Env = s.environment()
+	// A group of its own, so that what the shell started ends with it. Killing the
+	// shell alone leaves the rest of a pipeline running.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	// Without this, a command whose child keeps the output pipe open (a
+	// backgrounded process) leaves Wait blocked after the shell has ended.
+	// WaitDelay forces the pipes closed shortly after.
 	cmd.WaitDelay = 2 * time.Second
-	out, err := cmd.CombinedOutput()
+	// Only the end is kept while the command writes. All of it could be more than
+	// there is memory.
+	out := &tail{max: s.maxOutput}
+	cmd.Stdout, cmd.Stderr = out, out
+	err := cmd.Run()
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // whatever it left in the background
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
 
-	body := truncateOutput(string(out), s.maxOutput)
+	body := out.String()
 
 	// A timeout is worth naming: the model should know the command was killed
 	// rather than that it produced empty output.
@@ -151,16 +175,48 @@ func withStatus(body, status string) string {
 	return body + "\n[" + status + "]"
 }
 
-// truncateOutput keeps the tail: for logs and long listings the end (latest
+// environment is Odin's own without what is hidden.
+func (s *Shell) environment() []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); !s.hide[name] {
+			env = append(env, entry)
+		}
+	}
+	return env
+}
+
+// tail keeps the end of what is written to it: for logs and long listings the end (latest
 // events, the error) is usually what matters more than the head.
-func truncateOutput(s string, max int) string {
-	s = strings.TrimRight(s, "\n")
-	if len(s) <= max {
-		return s
+type tail struct {
+	max  int
+	kept []byte
+	cut  bool
+}
+
+func (t *tail) Write(p []byte) (int, error) {
+	t.kept = append(t.kept, p...)
+	if len(t.kept) > 2*t.max { // not at every write
+		t.trim()
 	}
-	tail := s[len(s)-max:]
-	if nl := strings.IndexByte(tail, '\n'); nl >= 0 && nl < len(tail)-1 {
-		tail = tail[nl+1:]
+	return len(p), nil
+}
+
+func (t *tail) trim() {
+	if over := len(t.kept) - t.max; over > 0 {
+		t.kept, t.cut = append(t.kept[:0], t.kept[over:]...), true
 	}
-	return "[output truncated to last " + fmt.Sprint(max) + " bytes]\n" + tail
+}
+
+func (t *tail) String() string {
+	t.kept = bytes.TrimRight(t.kept, "\n")
+	t.trim()
+	text := string(t.kept)
+	if !t.cut {
+		return text
+	}
+	if nl := strings.IndexByte(text, '\n'); nl >= 0 && nl < len(text)-1 {
+		text = text[nl+1:]
+	}
+	return "[output truncated to last " + fmt.Sprint(t.max) + " bytes]\n" + text
 }
