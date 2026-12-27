@@ -62,6 +62,7 @@ type fakeTelegram struct {
 	setCommands int      // times setMyCommands was called
 	getResult   string   // what getMyCommands returns (default: empty set)
 	chatActions int      // times sendChatAction was called
+	polls       int      // times getUpdates was called
 
 	// failSends makes send methods return an API error, standing in for a
 	// Telegram outage. sendsBeforeFail lets the first N succeed, which is how
@@ -141,6 +142,14 @@ func (f *fakeTelegram) server(t *testing.T) *httptest.Server {
 			f.mu.Lock()
 			f.deleted = append(f.deleted, id)
 			f.mu.Unlock()
+		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
+			f.mu.Lock()
+			f.polls++
+			f.mu.Unlock()
+			select { // the real one holds the request until something comes
+			case <-r.Context().Done():
+			case <-time.After(20 * time.Millisecond):
+			}
 		case strings.HasSuffix(r.URL.Path, "/getMyCommands"):
 			f.mu.Lock()
 			result := f.getResult
@@ -178,6 +187,12 @@ func (f *fakeTelegram) chatActionCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.chatActions
+}
+
+func (f *fakeTelegram) pollCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.polls
 }
 
 func (f *fakeTelegram) setCommandCalls() int {
@@ -224,6 +239,7 @@ func newGateway(t *testing.T, agent Agent, allowed []int64) (*Telegram, *fakeTel
 	}
 	g.http = srv.Client()
 	g.baseURL = srv.URL
+	g.sendPause = time.Millisecond
 	return g, fake
 }
 
@@ -446,8 +462,10 @@ func TestExpiredSessionStartsFresh(t *testing.T) {
 
 	agent.mu.Lock()
 	defer agent.mu.Unlock()
-	if len(agent.calls[1]) != 1 {
-		t.Fatalf("expired session carried history: %+v", agent.calls[1])
+	for _, call := range agent.calls { // the archival turn of the old one can come first
+		if last := call[len(call)-1].Content; last == "midnight" && len(call) != 1 {
+			t.Fatalf("expired session carried history: %+v", call)
+		}
 	}
 }
 
@@ -509,14 +527,14 @@ func TestClearChatDeletesTrackedMessages(t *testing.T) {
 
 	g.track(1, 10)
 	g.track(1, 11)
-	g.clearChat(context.Background(), 1)
+	g.respond(context.Background(), 1, "/new")
 
 	if got := fake.deletedIDs(); len(got) != 2 || got[0] != 10 || got[1] != 11 {
 		t.Fatalf("deleted = %v, want [10 11]", got)
 	}
-	// A second clear finds nothing left to delete.
-	g.clearChat(context.Background(), 1)
-	if got := fake.deletedIDs(); len(got) != 2 {
+	// A second clear finds only the answer to the first one.
+	g.respond(context.Background(), 1, "/new")
+	if got := fake.deletedIDs(); len(got) != 3 || got[2] != 1 {
 		t.Fatalf("tracking not cleared: deleted = %v", got)
 	}
 }
@@ -570,8 +588,8 @@ func TestAgentErrorIsReported(t *testing.T) {
 	}
 }
 
-// A failed turn must not poison the history and replay forever.
-func TestFailedTurnIsDroppedFromHistory(t *testing.T) {
+// What failed must not poison the history. But he asked for something, and "try again" has to work.
+func TestAFailedTurnIsRemembered(t *testing.T) {
 	agent := &fakeAgent{err: errors.New("boom")}
 	g, _ := newGateway(t, agent, []int64{1})
 
@@ -587,8 +605,9 @@ func TestFailedTurnIsDroppedFromHistory(t *testing.T) {
 
 	agent.mu.Lock()
 	defer agent.mu.Unlock()
-	if len(agent.calls[1]) != 1 {
-		t.Fatalf("failed turn stayed in history: %+v", agent.calls[1])
+	seen := agent.calls[1]
+	if len(seen) != 3 || seen[0].Content != "first" || seen[1].Role != model.RoleAssistant || !strings.Contains(seen[1].Content, "boom") {
+		t.Fatalf("%+v", seen)
 	}
 }
 
