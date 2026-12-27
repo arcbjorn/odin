@@ -445,9 +445,6 @@ func (s *Switcher) buildSwitched(target ModelTarget) (model.Provider, error) {
 		}
 		providers = append(providers, transport)
 	}
-	if len(providers) == 1 {
-		return providers[0], nil
-	}
 	return model.NewChain(model.ChainConfig{Providers: providers, Logger: s.log})
 }
 
