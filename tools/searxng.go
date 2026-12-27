@@ -19,9 +19,7 @@ import (
 // fine services, but they reintroduce exactly the metered spend this agent
 // was built to avoid.
 //
-// Not wired into any profile yet. None of the scheduled jobs search, so this
-// exists as a ready implementation rather than a speculative dependency —
-// set search_url in config.toml to switch it on.
+// Set search_url in config.toml to switch it on.
 //
 // SearXNG serves HTML only by default; the JSON output format must be enabled
 // in its settings.yml (`search.formats: [html, json]`), otherwise every query
@@ -63,6 +61,8 @@ type searxResponse struct {
 		URL     string `json:"url"`
 		Content string `json:"content"`
 	} `json:"results"`
+	// Unresponsive are the engines that did not answer, each with the reason.
+	Unresponsive [][]string `json:"unresponsive_engines"`
 }
 
 // Search runs one query.
@@ -115,7 +115,22 @@ func (s *SearXNG) Search(ctx context.Context, query string, limit int) ([]Search
 			Snippet: truncateSnippet(r.Content),
 		})
 	}
+	if len(out) == 0 && len(parsed.Unresponsive) > 0 {
+		// Nothing was found, or nobody has looked? They must not read the same.
+		var silent []string
+		for _, engine := range parsed.Unresponsive {
+			silent = append(silent, strings.Join(engine, ": "))
+		}
+		return nil, silentEngines(strings.Join(silent, ", "))
+	}
 	return out, nil
+}
+
+// silentEngines names the search engines that did not answer when there are no results.
+type silentEngines string
+
+func (s silentEngines) Error() string {
+	return "no results; these search engines did not answer: " + string(s)
 }
 
 // truncateSnippet keeps result listings cheap: ten hits of full page text
