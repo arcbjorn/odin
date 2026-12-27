@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -373,6 +374,68 @@ func TestToolSchemasAreSmall(t *testing.T) {
 	} {
 		if tool.props > 6 {
 			t.Errorf("%s has %d properties; keep tool schemas small", tool.name, tool.props)
+		}
+	}
+}
+
+// OR REPLACE deletes the row that is there, with everything the statement does not name, and reports
+// one row affected as if nothing had been lost.
+func TestReplaceDoesNotWipeARow(t *testing.T) {
+	s := newDB(t, "UTC")
+	if _, err := callTool(t, s.handleExec, `INSERT INTO daily_reviews(date, actual_output) VALUES ('2026-12-27', 'in his own words')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`INSERT OR REPLACE INTO daily_reviews(date, day_score) VALUES ('2026-12-27', 7)`,
+		"insert\n\tor /* why not */ replace into daily_reviews(date, day_score) values ('2026-12-27', 7)",
+		`UPDATE OR REPLACE daily_reviews SET day_score = 7`,
+		`REPLACE INTO daily_reviews(date, day_score) VALUES ('2026-12-27', 7)`,
+	} {
+		if out, err := callTool(t, s.handleExec, statement); err == nil {
+			t.Errorf("%s: %s", statement, out)
+		}
+	}
+	for _, statement := range []string{
+		`INSERT INTO daily_reviews(date, day_score) VALUES ('2026-12-27', 7) ON CONFLICT(date) DO UPDATE SET day_score = excluded.day_score`,
+		`INSERT INTO events(timestamp, type, note) VALUES ('2026-12-27 10:00', 'note', 'insert or replace into the plan')`,
+		`INSERT OR IGNORE INTO daily_reviews(date) VALUES ('2026-12-27')`,
+	} {
+		if _, err := callTool(t, s.handleExec, statement); err != nil {
+			t.Errorf("%s: %v", statement, err)
+		}
+	}
+	if out, err := callTool(t, s.handleQuery, `SELECT actual_output, day_score FROM daily_reviews`); err != nil || !strings.Contains(out, "in his own words\t7") {
+		t.Errorf("%q, %v", out, err)
+	}
+}
+
+// There is one connection. A recursion without an end held it, and every job after it failed too.
+func TestAStatementWithoutAnEndIsEnded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.sqlite")
+	db, err := OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(`CREATE TABLE a (x INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewSQLite(db, SQLiteConfig{Location: time.UTC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.timeout = 300 * time.Millisecond
+	endless := `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c`
+	for name, run := range map[string]func() (string, error){
+		"a query": func() (string, error) { return callTool(t, s.handleQuery, endless) },
+		"a write": func() (string, error) { return callTool(t, s.handleExec, `INSERT INTO a `+endless) },
+	} {
+		begin := time.Now()
+		if out, err := run(); err == nil || !strings.Contains(err.Error(), "was ended after 300ms") || time.Since(begin) > 5*time.Second {
+			t.Errorf("%s: %q, %v after %s", name, out, err, time.Since(begin))
+		}
+		if _, err := callTool(t, s.handleExec, `INSERT INTO a VALUES (1)`); err != nil {
+			t.Errorf("after %s nothing can be written: %v", name, err)
 		}
 	}
 }
