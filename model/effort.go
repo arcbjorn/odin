@@ -18,11 +18,9 @@ import (
 // was never chosen for.
 //
 // rejected is the safety net for exactly that case. A model that answers a
-// reasoning hint with HTTP 400 would otherwise fail every turn: the chain
-// treats 400 as a malformed request of our own making and aborts instead of
-// falling back, which is right in general and fatal here. So the first
-// rejection latches the hint off for this transport and the call is retried
-// once without it.
+// reasoning hint with HTTP 400 would otherwise refuse every turn, and a provider
+// that works would never be used. So the call is repeated without the hint, and
+// when that helps, the hint stays off for this transport.
 type effortState struct {
 	provider string
 	// configured is the per-provider level from config.toml. Empty defers to
@@ -53,18 +51,24 @@ func (e *effortState) resolve(requested string) string {
 	return requested
 }
 
-// retryWithout reports whether err is this model refusing the reasoning hint,
-// latching it off so the retry — and every later turn — omits it.
-func (e *effortState) retryWithout(requested string, err error) bool {
-	if e.resolve(requested) == "" || !effortRejected(err) {
-		return false
+// run makes the call with the hint, and once more without it if the model refuses the hint.
+func (e *effortState) run(requested string, call func(effort string) (*Response, error)) (*Response, error) {
+	effort := e.resolve(requested)
+	resp, err := call(effort)
+	if err == nil || effort == "" || !effortRejected(err) {
+		return resp, err
 	}
-	if e.rejected.Swap(true) {
-		return false // another turn already latched it; do not retry twice
+	resp, without := call("")
+	if without != nil {
+		// The hint was not the reason, or not the only one. Dropping it for good would make every
+		// later answer worse, and nobody would know why.
+		return nil, without
 	}
-	e.log.Warn("model rejected the reasoning effort hint; dropping it for this provider",
-		"provider", e.provider, "error", err)
-	return true
+	if !e.rejected.Swap(true) {
+		e.log.Warn("model rejected the reasoning effort hint; dropping it for this provider",
+			"provider", e.provider, "error", err)
+	}
+	return resp, nil
 }
 
 // effortRejected reports whether a failure is a provider refusing the
@@ -76,6 +80,9 @@ func effortRejected(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(perr.Message)
+	if strings.Contains(msg, "reasoning_content") {
+		return false // a part of the history that some providers want back
+	}
 	for _, marker := range []string{"reasoning_effort", "reasoning effort", "effort", "thinking", "reasoning"} {
 		if strings.Contains(msg, marker) {
 			return true
