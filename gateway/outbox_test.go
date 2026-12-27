@@ -2,12 +2,18 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/arcbjorn/odin/transcript"
 )
+
+// once sends as the retries from the outbox do.
+func (t *Telegram) once(ctx context.Context, m message) (string, error) { return t.send(ctx, m, 1) }
 
 func newGatewayWithOutbox(t *testing.T, path string) (*Telegram, *fakeTelegram) {
 	t.Helper()
@@ -26,6 +32,7 @@ func newGatewayWithOutbox(t *testing.T, path string) (*Telegram, *fakeTelegram) 
 	}
 	g.http = srv.Client()
 	g.baseURL = srv.URL
+	g.sendPause = time.Millisecond
 	return g, fake
 }
 
@@ -63,7 +70,7 @@ func TestOutboxRetriesUntilDelivered(t *testing.T) {
 
 	// Telegram comes back.
 	fake.setFailSends(false, 0)
-	g.outbox.flush(context.Background(), g.sendWithButtons, time.Now())
+	g.outbox.flush(context.Background(), g.once, time.Now())
 
 	if got := g.outbox.pending(); got != 0 {
 		t.Fatalf("pending = %d, want the queue drained", got)
@@ -91,7 +98,7 @@ func TestOutboxSurvivesRestart(t *testing.T) {
 	if got := second.outbox.pending(); got != 1 {
 		t.Fatalf("restored pending = %d, want 1", got)
 	}
-	second.outbox.flush(context.Background(), second.sendWithButtons, time.Now())
+	second.outbox.flush(context.Background(), second.once, time.Now())
 
 	if got := second.outbox.pending(); got != 0 {
 		t.Fatalf("pending after flush = %d", got)
@@ -106,9 +113,9 @@ func TestOutboxSurvivesRestart(t *testing.T) {
 func TestOutboxLabelsDelayedMessages(t *testing.T) {
 	g, fake := newGatewayWithOutbox(t, "")
 	queued := time.Now()
-	g.outbox.queue(1, "the morning brief", queued)
+	g.outbox.queue(outboxEntry{message: message{ChatID: 1, Text: "the morning brief"}, QueuedAt: queued})
 
-	g.outbox.flush(context.Background(), g.sendWithButtons, queued.Add(3*time.Hour))
+	g.outbox.flush(context.Background(), g.once, queued.Add(3*time.Hour))
 
 	msgs := fake.messages()
 	if len(msgs) != 1 {
@@ -125,9 +132,9 @@ func TestOutboxLabelsDelayedMessages(t *testing.T) {
 func TestOutboxDeliversPromptRetryWithoutALabel(t *testing.T) {
 	g, fake := newGatewayWithOutbox(t, "")
 	queued := time.Now()
-	g.outbox.queue(1, "the morning brief", queued)
+	g.outbox.queue(outboxEntry{message: message{ChatID: 1, Text: "the morning brief"}, QueuedAt: queued})
 
-	g.outbox.flush(context.Background(), g.sendWithButtons, queued.Add(30*time.Second))
+	g.outbox.flush(context.Background(), g.once, queued.Add(30*time.Second))
 
 	if msgs := fake.messages(); len(msgs) != 1 || strings.Contains(msgs[0], "delayed") {
 		t.Fatalf("a prompt retry needs no delay label: %v", msgs)
@@ -139,9 +146,9 @@ func TestOutboxDeliversPromptRetryWithoutALabel(t *testing.T) {
 func TestOutboxDropsStaleMessages(t *testing.T) {
 	g, fake := newGatewayWithOutbox(t, "")
 	queued := time.Now()
-	g.outbox.queue(1, "yesterday's brief", queued)
+	g.outbox.queue(outboxEntry{message: message{ChatID: 1, Text: "yesterday's brief"}, QueuedAt: queued})
 
-	g.outbox.flush(context.Background(), g.sendWithButtons, queued.Add(maxOutboxAge+time.Minute))
+	g.outbox.flush(context.Background(), g.once, queued.Add(maxOutboxAge+time.Minute))
 
 	if got := g.outbox.pending(); got != 0 {
 		t.Fatalf("pending = %d, want the stale entry dropped", got)
@@ -151,17 +158,60 @@ func TestOutboxDropsStaleMessages(t *testing.T) {
 	}
 }
 
-func TestOutboxDropsAfterTooManyAttempts(t *testing.T) {
+// Twenty attempts, one at every poll, were over after twenty minutes, and sooner in a chat, where a
+// poll returns at once. The queue promises a day.
+func TestOutboxOutlastsALongOutage(t *testing.T) {
 	g, fake := newGatewayWithOutbox(t, "")
 	fake.setFailSends(true, 0)
-	now := time.Now()
-	g.outbox.queue(1, "the morning brief", now)
+	begin := time.Now()
+	g.outbox.queue(outboxEntry{message: message{ChatID: 1, Text: "the morning brief"}, QueuedAt: begin})
 
-	for i := 0; i < maxOutboxAttempts+1; i++ {
-		g.outbox.flush(context.Background(), g.sendWithButtons, now)
+	attempts := 0
+	count := func(ctx context.Context, m message) (string, error) {
+		attempts++
+		return g.send(ctx, m, 1)
 	}
-	if got := g.outbox.pending(); got != 0 {
-		t.Fatalf("pending = %d, want the entry abandoned after %d attempts", got, maxOutboxAttempts)
+	now := begin
+	for ; now.Before(begin.Add(23 * time.Hour)); now = now.Add(time.Minute) {
+		g.outbox.flush(context.Background(), count, now)
+	}
+	if got := g.outbox.pending(); got != 1 || attempts > 60 {
+		t.Fatalf("after 23 hours %d wait, with %d attempts", got, attempts)
+	}
+
+	fake.setFailSends(false, 0)
+	g.outbox.flush(context.Background(), count, now.Add(maxOutboxPause))
+	if got := fake.messages(); len(got) != 1 || strings.Count(got[0], "delayed") != 1 || !strings.HasSuffix(got[0], "the morning brief") {
+		t.Errorf("it arrives as %q", got)
+	}
+}
+
+// Two jobs are minutes apart, so one outage is enough: what the second queued while the first was
+// being retried was erased.
+func TestOutboxKeepsWhatIsQueuedMeanwhile(t *testing.T) {
+	for name, result := range map[string]error{"it fails": errors.New("still down"), "it is delivered": nil} {
+		path := filepath.Join(t.TempDir(), "outbox.json")
+		g, _ := newGatewayWithOutbox(t, path)
+		now := time.Now()
+		g.outbox.queue(outboxEntry{message: message{ChatID: 1, Text: "morning brief"}, QueuedAt: now})
+		g.outbox.flush(context.Background(), func(_ context.Context, m message) (string, error) {
+			g.outbox.queue(outboxEntry{message: message{ChatID: 1, Text: "travel day"}, QueuedAt: now})
+			if result != nil {
+				return m.Text, result
+			}
+			return "", nil
+		}, now)
+		var left []string
+		for _, entry := range newOutbox(path, quiet()).entries {
+			left = append(left, entry.Text)
+		}
+		want := "travel day"
+		if result != nil {
+			want = "morning brief, travel day"
+		}
+		if got := strings.Join(left, ", "); got != want {
+			t.Errorf("%s: %q is left, want %q", name, got, want)
+		}
 	}
 }
 
@@ -172,7 +222,7 @@ func TestOutboxBoundsQueueSize(t *testing.T) {
 	now := time.Now()
 
 	for i := 0; i < maxOutboxEntries+10; i++ {
-		g.outbox.queue(1, "brief", now)
+		g.outbox.queue(outboxEntry{message: message{ChatID: 1, Text: "brief"}, QueuedAt: now})
 	}
 	if got := g.outbox.pending(); got != maxOutboxEntries {
 		t.Fatalf("pending = %d, want it capped at %d", got, maxOutboxEntries)
@@ -198,7 +248,7 @@ func TestOutboxQueuesOnlyUndeliveredChunks(t *testing.T) {
 	}
 
 	fake.setFailSends(false, 0)
-	g.outbox.flush(context.Background(), g.sendWithButtons, time.Now())
+	g.outbox.flush(context.Background(), g.once, time.Now())
 
 	msgs := fake.messages()
 	withAlpha, withOmega := 0, 0
@@ -231,16 +281,22 @@ func TestNotifyDoesNotQueueForDisallowedChat(t *testing.T) {
 	}
 }
 
-// Interactive replies are not queued: the user is present, and answering a
-// question they have moved on from is worse than not answering.
-func TestChatReplyFailureIsNotQueued(t *testing.T) {
+// The work is done and the agent believes that he knows the answer, so an answer that cannot be sent is
+// kept, and is a part of the conversation once it arrives.
+func TestAChatReplyThatFailsIsDeliveredLater(t *testing.T) {
 	g, fake := newGatewayWithOutbox(t, "")
+	g.transcript = openTranscript(t)
 	fake.setFailSends(true, 0)
 
 	g.respond(context.Background(), 1, "hello")
-
-	if got := g.outbox.pending(); got != 0 {
-		t.Fatalf("pending = %d, want chat replies left out of the outbox", got)
+	if got := g.outbox.pending(); got != 1 || g.outbox.entries[0].Source != transcript.SourceChat {
+		t.Fatalf("%d wait", got)
+	}
+	fake.setFailSends(false, 0)
+	g.outbox.flush(context.Background(), g.once, time.Now())
+	said, err := g.transcript.Recent(context.Background(), 1, time.Now().Add(-time.Hour), 10, transcript.SourceChat)
+	if got := fake.messages(); len(got) != 1 || err != nil || len(said) != 1 || said[0].Text != "x" {
+		t.Errorf("sent %q, recorded %+v, %v", got, said, err)
 	}
 }
 
