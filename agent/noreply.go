@@ -14,12 +14,10 @@ const NoReply = "NO_REPLY"
 // sentinel is a mistake worth surfacing.
 const noReplySlack = 300
 
-// IsNoReply reports whether a job's output means "send nothing".
+// IsNoReply reports whether a job's output means "send nothing". No output at all does not: it is what
+// a provider returns when something went wrong.
 func IsNoReply(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return true
-	}
 	if !strings.Contains(trimmed, NoReply) {
 		return false
 	}
