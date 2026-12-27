@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -267,6 +268,12 @@ func (w *Web) handleSearch(ctx context.Context, raw json.RawMessage) (string, er
 	}
 
 	results, err := w.searcher.Search(ctx, query, limit)
+	var silent silentEngines
+	if errors.As(err, &silent) {
+		// An answer, not a failure: the others have looked, and a scout that searches for
+		// rare things would soon trip the guardrail for failing tools.
+		return "(" + silent.Error() + ")", nil
+	}
 	if err != nil {
 		return "", err
 	}
