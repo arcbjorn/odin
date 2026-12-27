@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/arcbjorn/odin/transcript"
 )
 
 // A numbered brief gets one button per item plus an explicit "none".
@@ -239,7 +241,7 @@ func markupCount(markups []string) int {
 func TestVerdictButtonsRideOnTheFinalChunkOnly(t *testing.T) {
 	g, fake := newGatewayWithOutbox(t, "")
 
-	if _, err := g.send(context.Background(), 1, splitBrief(t)); err != nil {
+	if _, err := g.send(context.Background(), message{ChatID: 1, Text: splitBrief(t), Source: transcript.SourceChat}, 1); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 
@@ -274,7 +276,7 @@ func TestVerdictButtonsRideOnTheFinalChunkOnly(t *testing.T) {
 func TestPlainReplyCarriesNoKeyboard(t *testing.T) {
 	g, fake := newGatewayWithOutbox(t, "")
 
-	if _, err := g.send(context.Background(), 1, "just a sentence, nothing to rank"); err != nil {
+	if _, err := g.send(context.Background(), message{ChatID: 1, Text: "just a sentence, nothing to rank", Source: transcript.SourceChat}, 1); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 
@@ -300,7 +302,7 @@ func TestRequeuedFinalChunkKeepsItsKeyboard(t *testing.T) {
 	}
 
 	fake.setFailSends(false, 0)
-	g.outbox.flush(context.Background(), g.sendWithButtons, time.Now())
+	g.outbox.flush(context.Background(), g.once, time.Now())
 
 	markups := fake.sentMarkups()
 	if n := markupCount(markups); n != 1 {
@@ -342,7 +344,7 @@ func TestRequeuedTailInheritsTheBriefsKeyboard(t *testing.T) {
 	}
 
 	fake.setFailSends(false, 0)
-	g.outbox.flush(context.Background(), g.sendWithButtons, time.Now())
+	g.outbox.flush(context.Background(), g.once, time.Now())
 
 	markups := fake.sentMarkups()
 	if n := markupCount(markups); n != 1 {
@@ -368,7 +370,7 @@ func TestRequeuedPlainMessageStaysPlain(t *testing.T) {
 	}
 
 	fake.setFailSends(false, 0)
-	g.outbox.flush(context.Background(), g.sendWithButtons, time.Now())
+	g.outbox.flush(context.Background(), g.once, time.Now())
 
 	if n := markupCount(fake.sentMarkups()); n != 0 {
 		t.Fatalf("%d sends carried a keyboard, want 0 — this brief never had one", n)
