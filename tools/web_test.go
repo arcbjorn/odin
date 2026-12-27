@@ -383,3 +383,25 @@ func TestSnippetsAreTruncated(t *testing.T) {
 		t.Fatalf("truncation not marked: %q", got)
 	}
 }
+
+// Three of four engines refuse a server now and then. When all of them do, that is not "no results".
+func TestSearXNGSaysWhenNobodyLooked(t *testing.T) {
+	for body, fails := range map[string]bool{
+		`{"results":[],"unresponsive_engines":[["google","CAPTCHA"],["brave","too many requests"]]}`: true,
+		`{"results":[{"title":"a","url":"https://a.test"}],"unresponsive_engines":[["brave","x"]]}`:  false,
+		`{"results":[],"unresponsive_engines":[]}`:                                                   false,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }))
+		s, err := NewSearXNG(SearXNGConfig{BaseURL: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		web := NewWeb(WebConfig{Searcher: s})
+		out, err := web.handleSearch(context.Background(), json.RawMessage(`{"query":"x"}`))
+		srv.Close()
+		// Not as a failure of the tool: eight of those end a job.
+		if err != nil || strings.Contains(out, "did not answer: google: CAPTCHA, brave: too many requests") != fails {
+			t.Errorf("%s: %q, %v", body, out, err)
+		}
+	}
+}
