@@ -257,7 +257,7 @@ func cmdStatus(args []string) error {
 		return nil
 	}
 
-	scheduler, err := buildScheduler(rt, nil, log)
+	scheduler, err := buildScheduler(rt, nil, log, 0)
 	if err != nil {
 		return err
 	}
@@ -274,6 +274,8 @@ func cmdStatus(args []string) error {
 		fmt.Printf("  %-18s %-12s %-14s next %s\n",
 			h.Name, h.Schedule, state, formatTime(h.NextRun))
 		switch {
+		case h.Running:
+			fmt.Printf("  %-18s runs since %s, or was interrupted\n", "", formatTime(h.LastRun))
 		case h.LastSkipped:
 			fmt.Printf("  %-18s last run SKIPPED (%s)\n", "", h.LastError)
 		case h.LastError != "":
