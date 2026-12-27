@@ -204,3 +204,42 @@ func TestEffortRejectedDetection(t *testing.T) {
 		})
 	}
 }
+
+// DeepSeek's words for a history it does not like switched the thinking off until the next restart.
+func TestEffortStaysWhenItWasNotTheReason(t *testing.T) {
+	var efforts []string
+	refusal := "The `reasoning_content` in the thinking mode must be passed back to the API."
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		efforts = append(efforts, body.ReasoningEffort)
+		w.Header().Set("Content-Type", "application/json")
+		if refusal != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": refusal}})
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	p := NewOpenAI(OpenAIConfig{Provider: "primary", Model: "m1", BaseURL: srv.URL, Tokens: StaticToken("k"), Logger: quietLog()})
+
+	ask := func() error {
+		_, err := p.Complete(context.Background(), Request{Effort: "high"})
+		return err
+	}
+	if ask() == nil || len(efforts) != 1 {
+		t.Fatalf("it asked with %q", efforts)
+	}
+	// This one could be about the hint, but it helps nothing to leave it out.
+	refusal = "thinking blocks are malformed"
+	if ask() == nil || len(efforts) != 3 {
+		t.Fatalf("it asked with %q", efforts)
+	}
+	refusal = ""
+	if err := ask(); err != nil || efforts[3] != "high" {
+		t.Fatalf("it asked with %q, %v", efforts, err)
+	}
+}
