@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -22,6 +21,7 @@ type OpenAI struct {
 	baseURL  string
 	tokens   TokenSource
 	http     *http.Client
+	silence  time.Duration
 	headers  map[string]string
 	// sessionHeader is the header a provider wants the conversation's id in, if any.
 	sessionHeader string
@@ -45,18 +45,19 @@ type OpenAIConfig struct {
 	Headers map[string]string
 	// SessionHeader names the header for Request.SessionID. Empty sends none.
 	SessionHeader string
-	Timeout       time.Duration
-	Logger        *slog.Logger
+	// Timeout is how long the provider may be silent, see defaultSilence.
+	Timeout time.Duration
+	Logger  *slog.Logger
 }
 
 // NewOpenAI builds an OpenAI-compatible provider.
 func NewOpenAI(cfg OpenAIConfig) *OpenAI {
-	timeout := cfg.Timeout
-	if timeout == 0 {
+	silence := cfg.Timeout
+	if silence == 0 {
 		// Fail fast so a stalled provider drops to the next fallback instead of
 		// hanging the turn. A dead primary combined with a long timeout and
 		// retries once left interactive turns stuck for minutes.
-		timeout = 120 * time.Second
+		silence = defaultSilence
 	}
 	headers := make(map[string]string, len(cfg.Headers))
 	for name, value := range cfg.Headers {
@@ -69,7 +70,8 @@ func NewOpenAI(cfg OpenAIConfig) *OpenAI {
 		tokens:   cfg.Tokens,
 		effort:   newEffortState(cfg.Provider, cfg.Effort, cfg.DropEffort, cfg.Logger),
 		headers:  headers,
-		http:     &http.Client{Timeout: timeout},
+		http:     &http.Client{},
+		silence:  silence,
 
 		sessionHeader: cfg.SessionHeader,
 	}
@@ -105,6 +107,11 @@ type oaiRequest struct {
 	MaxTokens       int          `json:"max_tokens,omitempty"`
 	Tools           []oaiTool    `json:"tools,omitempty"`
 	ReasoningEffort string       `json:"reasoning_effort,omitempty"`
+	Stream          bool         `json:"stream"`
+	// StreamOptions asks for the usage, which a stream does not have by itself.
+	StreamOptions struct {
+		IncludeUsage bool `json:"include_usage"`
+	} `json:"stream_options"`
 }
 
 type oaiTool struct {
@@ -117,26 +124,34 @@ type oaiTool struct {
 }
 
 type oaiResponse struct {
-	Choices []struct {
-		Message struct {
-			Content          string          `json:"content"`
-			ToolCalls        []oaiToolCall   `json:"tool_calls"`
-			ReasoningContent json.RawMessage `json:"reasoning_content"`
-			ReasoningDetails json.RawMessage `json:"reasoning_details"`
-			Reasoning        json.RawMessage `json:"reasoning"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage struct {
-		PromptTokens        int `json:"prompt_tokens"`
-		CompletionTokens    int `json:"completion_tokens"`
-		PromptTokensDetails struct {
-			CachedTokens int `json:"cached_tokens"`
-		} `json:"prompt_tokens_details"`
-	} `json:"usage"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
+	Choices []oaiChoice `json:"choices"`
+	Usage   oaiUsage    `json:"usage"`
+	Error   *oaiError   `json:"error"`
+}
+
+type oaiChoice struct {
+	Message      oaiAnswer `json:"message"`
+	FinishReason string    `json:"finish_reason"`
+}
+
+type oaiAnswer struct {
+	Content          string          `json:"content"`
+	ToolCalls        []oaiToolCall   `json:"tool_calls"`
+	ReasoningContent json.RawMessage `json:"reasoning_content"`
+	ReasoningDetails json.RawMessage `json:"reasoning_details"`
+	Reasoning        json.RawMessage `json:"reasoning"`
+}
+
+type oaiUsage struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	PromptTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
+type oaiError struct {
+	Message string `json:"message"`
 }
 
 // Complete runs one inference call, retrying once without the reasoning hint
@@ -154,7 +169,9 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 		Model:     o.model,
 		MaxTokens: req.MaxTokens,
 		Messages:  make([]oaiMessage, 0, len(req.Messages)+1),
+		Stream:    true,
 	}
+	body.StreamOptions.IncludeUsage = true
 	body.ReasoningEffort = o.effort.resolve(req.Effort)
 
 	// System goes first and stays byte-identical across turns so the provider's
@@ -206,7 +223,7 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 	}
 	session := sessionOf(req)
 
-	resp, err := doTokenRequest(ctx, o.http, o.tokens, func(token string) (*http.Request, error) {
+	resp, err := ask(ctx, o.http, o.silence, o.tokens, func(ctx context.Context, token string) (*http.Request, error) {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
@@ -230,15 +247,22 @@ func (o *OpenAI) complete(ctx context.Context, req Request) (*Response, error) {
 		// Retryable set above, so mark it 503: a different provider may work.
 		return nil, &Error{Provider: o.provider, Status: 503, Message: err.Error()}
 	}
-	defer resp.Body.Close()
+	defer resp.close()
 
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	payload, err := resp.read()
 	if err != nil {
 		return nil, &Error{Provider: o.provider, Status: 503, Message: err.Error()}
 	}
 
+	// A refusal comes in one piece, and so does the answer of a provider that does not stream.
 	var parsed oaiResponse
-	if err := json.Unmarshal(payload, &parsed); err != nil {
+	if resp.streams() && resp.StatusCode == http.StatusOK {
+		whole, err := projectChatStream(payload)
+		if err != nil {
+			return nil, &Error{Provider: o.provider, Status: 502, Message: err.Error()}
+		}
+		parsed = *whole
+	} else if err := json.Unmarshal(payload, &parsed); err != nil {
 		return nil, &Error{
 			Provider: o.provider,
 			Status:   resp.StatusCode,
