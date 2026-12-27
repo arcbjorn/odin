@@ -146,14 +146,10 @@ type antResponse struct {
 
 // Complete runs one inference call.
 func (a *Anthropic) Complete(ctx context.Context, req Request) (*Response, error) {
-	resp, err := a.complete(ctx, req)
-	if err != nil && a.effort.retryWithout(req.Effort, err) {
-		return a.complete(ctx, req)
-	}
-	return resp, err
+	return a.effort.run(req.Effort, func(effort string) (*Response, error) { return a.complete(ctx, req, effort) })
 }
 
-func (a *Anthropic) complete(ctx context.Context, req Request) (*Response, error) {
+func (a *Anthropic) complete(ctx context.Context, req Request, effort string) (*Response, error) {
 	maxTokens := req.MaxTokens
 	if maxTokens == 0 {
 		maxTokens = 16000
@@ -184,7 +180,7 @@ func (a *Anthropic) complete(ctx context.Context, req Request) (*Response, error
 	// Effort rides in output_config, not at the top level.
 	if !a.dropThinking {
 		body.Thinking = map[string]any{"type": "adaptive"}
-		if effort := a.effort.resolve(req.Effort); effort != "" {
+		if effort != "" {
 			body.OutputConfig = map[string]any{"effort": effort}
 		}
 	}
@@ -279,11 +275,7 @@ func (a *Anthropic) complete(ctx context.Context, req Request) (*Response, error
 
 	var parsed antResponse
 	if err := json.Unmarshal(payload, &parsed); err != nil {
-		return nil, &Error{
-			Provider: a.provider,
-			Status:   resp.StatusCode,
-			Message:  fmt.Sprintf("invalid json: %s", truncate(string(payload), 200)),
-		}
+		return nil, unreadable(a.provider, resp.StatusCode, payload)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -315,10 +307,10 @@ func (a *Anthropic) complete(ctx context.Context, req Request) (*Response, error
 		// thinking blocks are skipped: display defaults to "omitted", so their
 		// text is empty anyway.
 	}
-	if len(out.ToolCalls) > 0 {
+	if len(out.ToolCalls) > 0 && out.StopReason != StopLength {
 		out.StopReason = StopToolUse
 	}
-	return out, nil
+	return whole(out)
 }
 
 func mapAnthropicStop(r string) string {
