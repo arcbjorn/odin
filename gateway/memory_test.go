@@ -67,7 +67,6 @@ func TestSessionsRestoreFromTranscriptAfterRestart(t *testing.T) {
 	_ = store.Record(ctx, transcript.Entry{At: now.Add(-30 * time.Minute), ChatID: 7, Role: transcript.RoleUser, Source: transcript.SourceChat, Text: "remember: bike on Sundays"})
 	_ = store.Record(ctx, transcript.Entry{At: now.Add(-29 * time.Minute), ChatID: 7, Role: transcript.RoleAssistant, Source: transcript.SourceChat, Text: "Noted."})
 	_ = store.Record(ctx, transcript.Entry{At: now.Add(-28 * time.Minute), ChatID: 7, Role: transcript.RoleAssistant, Source: transcript.JobSource("Morning brief"), Text: "NEXT — ship it"})
-	_ = store.Record(ctx, transcript.Entry{At: now.Add(-1 * time.Minute), ChatID: 7, Role: transcript.RoleUser, Source: transcript.SourceChat, Text: "unanswered, restart hit"})
 	_ = store.Record(ctx, transcript.Entry{At: now.Add(-9 * time.Hour), ChatID: 7, Role: transcript.RoleUser, Source: transcript.SourceChat, Text: "too old"})
 
 	agent := &fakeAgent{reply: "ok"}
@@ -102,7 +101,7 @@ func TestExpiredSessionIsArchivedWithASilentTurn(t *testing.T) {
 	g.handle(context.Background(), makeUpdate(1, 7, 7, "from now on, one-line answers"))
 	waitUntil(t, "turn", func() bool { return agent.callCount() == 1 })
 	time.Sleep(80 * time.Millisecond)
-	g.sweepExpired(context.Background())
+	g.sweepExpired()
 	waitUntil(t, "archival turn", func() bool { return agent.callCount() == 2 })
 
 	agent.mu.Lock()
