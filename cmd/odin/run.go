@@ -322,32 +322,50 @@ func buildScheduler(rt *profile.Runtime, tg *gateway.Telegram, log *slog.Logger)
 		Logger:    log,
 		StatePath: filepath.Join(rt.Profile.StateDir, "scheduler.json"),
 		Runner: func(ctx context.Context, job sched.Job) error {
-			text, err := runJob(ctx, rt, job)
-			if err != nil {
-				return err
+			var send func(context.Context, string) error
+			if tg != nil {
+				send = func(ctx context.Context, text string) error {
+					return tg.NotifyFrom(ctx, chatID, transcript.JobSource(job.Name), text)
+				}
 			}
-			if agent.IsNoReply(text) {
-				// A job that decided there was nothing to say is a success, not
-				// a failure. It says so with NO_REPLY (or nothing at all): a
-				// fixed token is what a model reliably produces when asked for
-				// silence, where "output nothing" invites narration.
-				log.Info("job produced no message", "job", job.Name)
-				return nil
-			}
-			if tg == nil {
-				log.Info("job output (no gateway)", "job", job.Name, "text", text)
-				return nil
-			}
-			return tg.NotifyFrom(ctx, chatID, transcript.JobSource(job.Name), text)
+			return deliver(ctx, log, job.Name, func(ctx context.Context) (string, error) { return runJob(ctx, rt, job) }, send)
 		},
 	})
+}
+
+// deliver runs a job and sends what came of it. Without a gateway, send is nil.
+func deliver(ctx context.Context, log *slog.Logger, name string, run func(context.Context) (string, error), send func(context.Context, string) error) error {
+	text, err := run(ctx)
+	if err != nil {
+		// Without this only the log knows, and a brief that never comes looks like a quiet
+		// day. Not while the program stops: then nothing has failed.
+		if send != nil && ctx.Err() == nil {
+			if sent := send(ctx, jobFailure(name, err)); sent != nil {
+				log.Warn("cannot say that a job failed", "job", name, "error", sent)
+			}
+		}
+		return err
+	}
+	if agent.IsNoReply(text) {
+		// A job that decided there was nothing to say is a success, not
+		// a failure. It says so with NO_REPLY (or nothing at all): a
+		// fixed token is what a model reliably produces when asked for
+		// silence, where "output nothing" invites narration.
+		log.Info("job produced no message", "job", name)
+		return nil
+	}
+	if send == nil {
+		log.Info("job output (no gateway)", "job", name, "text", text)
+		return nil
+	}
+	return send(ctx, text)
 }
 
 // runJob executes one job's prompt as a single agent turn.
 func runJob(ctx context.Context, rt *profile.Runtime, job sched.Job) (string, error) {
 	// Jobs get their own timeout: a hung provider must not hold the slot
-	// until the next day's run.
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	// until the next day's run. A few turns that think for minutes each fit in.
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	defer cancel()
 
 	prompt, err := buildJobPrompt(rt, job)
@@ -362,7 +380,20 @@ func runJob(ctx context.Context, rt *profile.Runtime, job sched.Job) (string, er
 		}
 		return "", err
 	}
+	if res.CutOff {
+		// Out of the blue, nobody would know what was cut off.
+		return job.Name + ": " + res.Text, nil
+	}
 	return res.Text, nil
+}
+
+// jobFailure is what a chat is told about a job that did not get through. The whole error is in the log.
+func jobFailure(name string, err error) string {
+	reason := []rune(strings.Join(strings.Fields(err.Error()), " "))
+	if len(reason) > 300 {
+		reason = append(reason[:300], '…')
+	}
+	return fmt.Sprintf("%s failed: %s", name, string(reason))
 }
 
 // buildJobPrompt resolves declared skill dependencies before the model call.
