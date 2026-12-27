@@ -88,7 +88,7 @@ max_affected_rows = 100       # zero disables the transactional write limit
 
 [agent]
 max_turns = 20
-max_tokens = 4096
+max_tokens = 16000
 effort = "high"                  # low | medium | high
 
 # Providers are tried in order. The first is primary.
