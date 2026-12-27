@@ -163,7 +163,7 @@ func (w *Watchdog) Check() ([]Finding, error) {
 		}
 		rec, ran := state[m.Name]
 
-		if !ran {
+		if !ran || rec.At.IsZero() {
 			findings = append(findings, Finding{
 				Job:     m.Name,
 				Problem: "has never run",
