@@ -73,6 +73,8 @@ func cmdInit(args []string) error {
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	common := bindCommon(fs)
+	// Below the 30 seconds that Kubernetes and others give a container to stop.
+	grace := fs.Duration("grace", 20*time.Second, "how long answers and jobs may go on after a request to stop")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -83,15 +85,16 @@ func cmdRun(args []string) error {
 	}
 	defer rt.Close()
 
-	// SIGTERM is how systemd stops the unit; both signals drain cleanly.
+	// SIGTERM is how systemd or a container runtime asks to stop. What is being worked
+	// on gets the grace, and what is not done by then is taken up at the next start.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	tg, err := buildGateway(rt, log)
+	tg, err := buildGateway(rt, log, *grace)
 	if err != nil {
 		return err
 	}
-	scheduler, err := buildScheduler(rt, tg, log)
+	scheduler, err := buildScheduler(rt, tg, log, *grace)
 	if err != nil {
 		return err
 	}
@@ -179,7 +182,7 @@ func cmdOnce(args []string) error {
 		return nil
 	}
 
-	tg, err := buildGateway(rt, log)
+	tg, err := buildGateway(rt, log, 0)
 	if err != nil {
 		return err
 	}
@@ -233,7 +236,7 @@ func cmdAsk(args []string) error {
 }
 
 // buildGateway returns nil when the profile has no telegram config.
-func buildGateway(rt *profile.Runtime, log *slog.Logger) (*gateway.Telegram, error) {
+func buildGateway(rt *profile.Runtime, log *slog.Logger, grace time.Duration) (*gateway.Telegram, error) {
 	cfg := rt.Profile.Config.Telegram
 	if cfg.TokenEnv == "" {
 		return nil, nil
@@ -268,6 +271,7 @@ func buildGateway(rt *profile.Runtime, log *slog.Logger) (*gateway.Telegram, err
 		Switcher:    rt.Switcher,
 		OutboxPath:  filepath.Join(rt.Profile.StateDir, "outbox.json"),
 		KeptSummary: keptAcrossReset(rt.Profile),
+		Grace:       grace,
 	})
 }
 
@@ -303,7 +307,7 @@ func (a loopAgent) Run(ctx context.Context, history []model.Message) (string, []
 }
 
 // buildScheduler returns nil when the profile declares no jobs.
-func buildScheduler(rt *profile.Runtime, tg *gateway.Telegram, log *slog.Logger) (*sched.Scheduler, error) {
+func buildScheduler(rt *profile.Runtime, tg *gateway.Telegram, log *slog.Logger, grace time.Duration) (*sched.Scheduler, error) {
 	defs, err := jobs.Load(rt.Profile.Dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -321,6 +325,15 @@ func buildScheduler(rt *profile.Runtime, tg *gateway.Telegram, log *slog.Logger)
 		Location:  rt.Location,
 		Logger:    log,
 		StatePath: filepath.Join(rt.Profile.StateDir, "scheduler.json"),
+		Grace:     grace,
+		Missed: func(ctx context.Context, runs []sched.Missed) {
+			if tg == nil {
+				return
+			}
+			if err := tg.NotifyFrom(ctx, chatID, transcript.JobSource("missed"), missedRuns(runs)); err != nil {
+				log.Warn("cannot say that runs were missed", "error", err)
+			}
+		},
 		Runner: func(ctx context.Context, job sched.Job) error {
 			var send func(context.Context, string) error
 			if tg != nil {
@@ -348,7 +361,7 @@ func deliver(ctx context.Context, log *slog.Logger, name string, run func(contex
 	}
 	if agent.IsNoReply(text) {
 		// A job that decided there was nothing to say is a success, not
-		// a failure. It says so with NO_REPLY (or nothing at all): a
+		// a failure. It says so with NO_REPLY: a
 		// fixed token is what a model reliably produces when asked for
 		// silence, where "output nothing" invites narration.
 		log.Info("job produced no message", "job", name)
@@ -358,7 +371,10 @@ func deliver(ctx context.Context, log *slog.Logger, name string, run func(contex
 		log.Info("job output (no gateway)", "job", name, "text", text)
 		return nil
 	}
-	return send(ctx, text)
+	if err := send(ctx, text); err != nil {
+		return fmt.Errorf("%w: %w", sched.ErrDelivery, err)
+	}
+	return nil
 }
 
 // runJob executes one job's prompt as a single agent turn.
@@ -384,7 +400,24 @@ func runJob(ctx context.Context, rt *profile.Runtime, job sched.Job) (string, er
 		// Out of the blue, nobody would know what was cut off.
 		return job.Name + ": " + res.Text, nil
 	}
+	if strings.TrimSpace(res.Text) == "" {
+		return "", errors.New("the model gave no answer")
+	}
 	return res.Text, nil
+}
+
+// missedRuns is what a chat is told about jobs that did not run. In their place there is silence, which
+// is also what a job with nothing to say sends.
+func missedRuns(runs []sched.Missed) string {
+	var b strings.Builder
+	b.WriteString("I was not running, so these did not come:")
+	for _, run := range runs {
+		fmt.Fprintf(&b, "\n- %s, %s", run.Job, run.Due.Format("Mon 2 Jan 15:04"))
+		if run.Interrupted {
+			b.WriteString(" (it had begun)")
+		}
+	}
+	return b.String()
 }
 
 // jobFailure is what a chat is told about a job that did not get through. The whole error is in the log.
@@ -400,6 +433,9 @@ func jobFailure(name string, err error) string {
 // This makes jobs deterministic and avoids spending a turn hoping the model
 // notices an advisory skill name in the catalog.
 func buildJobPrompt(rt *profile.Runtime, job sched.Job) (string, error) {
+	if job.Again {
+		job.Prompt += "\n\n[system: an earlier run of this job was interrupted by a restart. Some of it may be done already, so look before you write anything.]"
+	}
 	if len(job.Skills) == 0 {
 		return job.Prompt, nil
 	}
