@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -60,8 +61,9 @@ type OAuthSource struct {
 	headers  map[string]string
 	http     *http.Client
 
-	mu     sync.Mutex
-	cached *OAuthToken
+	mu      sync.Mutex
+	cached  *OAuthToken
+	unsaved *unsavedToken
 }
 
 // OAuthConfig configures an OAuth token source.
@@ -120,7 +122,7 @@ func (o *OAuthSource) Token(ctx context.Context) (string, error) {
 
 	// Re-read under the lock: another process may have refreshed while we
 	// waited, in which case there is nothing to do.
-	tok, err := readToken(o.path)
+	tok, err := o.stored()
 	if err != nil {
 		return "", err
 	}
@@ -133,22 +135,10 @@ func (o *OAuthSource) Token(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("no refresh token in %s: re-run `odin auth`", o.path)
 	}
 
-	refreshed, err := o.refresh(ctx, tok.RefreshToken)
+	refreshed, err := o.renew(ctx, tok)
 	if err != nil {
 		return "", err
 	}
-	// Some providers rotate the refresh token, some return only an access
-	// token. Carry the old one forward when absent, or the next refresh has
-	// nothing to present.
-	if refreshed.RefreshToken == "" {
-		refreshed.RefreshToken = tok.RefreshToken
-	}
-	refreshed.LastRefresh = time.Now().UTC()
-
-	if err := writeToken(o.path, refreshed); err != nil {
-		return "", fmt.Errorf("persist refreshed token: %w", err)
-	}
-	o.cached = refreshed
 	return refreshed.AccessToken, nil
 }
 
@@ -168,7 +158,7 @@ func (o *OAuthSource) Recover(ctx context.Context, status int, rejectedToken str
 	}
 	defer unlock()
 
-	tok, err := readToken(o.path)
+	tok, err := o.stored()
 	if err != nil {
 		return "", false, err
 	}
@@ -180,29 +170,89 @@ func (o *OAuthSource) Recover(ctx context.Context, status int, rejectedToken str
 		return "", false, fmt.Errorf("no refresh token in %s: re-run `odin auth`", o.path)
 	}
 
-	refreshed, err := o.refresh(ctx, tok.RefreshToken)
+	refreshed, err := o.renew(ctx, tok)
 	if err != nil {
 		return "", false, err
 	}
-	if refreshed.RefreshToken == "" {
-		refreshed.RefreshToken = tok.RefreshToken
-	}
-	refreshed.LastRefresh = time.Now().UTC()
-	if err := writeToken(o.path, refreshed); err != nil {
-		return "", false, fmt.Errorf("persist refreshed token: %w", err)
-	}
-	o.cached = refreshed
 	return refreshed.AccessToken, true, nil
 }
 
 type tokenResponse struct {
-	AccessToken      string `json:"access_token"`
-	RefreshToken     string `json:"refresh_token"`
-	ExpiresIn        int    `json:"expires_in"`
-	ExpiredIn        int64  `json:"expired_in"`
-	TokenType        string `json:"token_type"`
-	Error            string `json:"error"`
-	ErrorDescription string `json:"error_description"`
+	AccessToken      string     `json:"access_token"`
+	RefreshToken     string     `json:"refresh_token"`
+	ExpiresIn        int        `json:"expires_in"`
+	ExpiredIn        int64      `json:"expired_in"`
+	TokenType        string     `json:"token_type"`
+	Error            oauthError `json:"error"`
+	ErrorDescription string     `json:"error_description"`
+}
+
+// oauthError is the reason of a refusal. The standard has a code there, and OpenAI an object.
+type oauthError string
+
+func (e *oauthError) UnmarshalJSON(raw []byte) error {
+	var object struct{ Code, Message string }
+	switch {
+	case json.Unmarshal(raw, (*string)(e)) == nil:
+	case json.Unmarshal(raw, &object) == nil && object.Message != "":
+		*e = oauthError(object.Message)
+	default:
+		*e = oauthError(object.Code)
+	}
+	return nil
+}
+
+// renew redeems the refresh token and stores what comes back. The caller holds the locks.
+//
+// Once it has begun it is brought to its end, also when the request that needed it is given up:
+// the provider may have replaced the refresh token already, and without the new one the login is lost.
+func (o *OAuthSource) renew(ctx context.Context, old *OAuthToken) (*OAuthToken, error) {
+	refreshed, err := o.refresh(context.WithoutCancel(ctx), old.RefreshToken)
+	if err != nil {
+		return nil, err
+	}
+	// Some providers rotate the refresh token, some return only an access
+	// token. Carry the old one forward when absent, or the next refresh has
+	// nothing to present.
+	if refreshed.RefreshToken == "" {
+		refreshed.RefreshToken = old.RefreshToken
+	}
+	refreshed.LastRefresh = time.Now().UTC()
+	o.cached = refreshed
+	if err := writeToken(o.path, refreshed); err != nil {
+		slog.Default().Error("cannot store the renewed login, it is lost when this process ends", "path", o.path, "error", err)
+		onDisk := old.RefreshToken
+		if o.unsaved != nil { // the one before was not stored either
+			onDisk = o.unsaved.onDisk
+		}
+		o.unsaved = &unsavedToken{token: refreshed, onDisk: onDisk}
+		return refreshed, nil
+	}
+	o.unsaved = nil
+	return refreshed, nil
+}
+
+// unsavedToken is a renewed login that could not be stored, and the refresh token that is on disk
+// in its place.
+type unsavedToken struct {
+	token  *OAuthToken
+	onDisk string
+}
+
+// stored returns the login on disk, or the one that should be there: what is on disk was used up. After
+// a new login something else is there, and counts. The caller holds the locks.
+func (o *OAuthSource) stored() (*OAuthToken, error) {
+	tok, err := readToken(o.path)
+	if o.unsaved == nil || (err == nil && tok.RefreshToken != o.unsaved.onDisk) {
+		o.unsaved = nil
+		return tok, err
+	}
+	if err := writeToken(o.path, o.unsaved.token); err == nil {
+		tok := o.unsaved.token
+		o.unsaved = nil
+		return tok, nil
+	}
+	return o.unsaved.token, nil
 }
 
 func (o *OAuthSource) refresh(ctx context.Context, refreshToken string) (*OAuthToken, error) {
@@ -233,7 +283,7 @@ func (o *OAuthSource) refresh(ctx context.Context, refreshToken string) (*OAuthT
 		// Never include the token in the message — errors get logged.
 		detail := parsed.ErrorDescription
 		if detail == "" {
-			detail = parsed.Error
+			detail = string(parsed.Error)
 		}
 		if detail == "" {
 			detail = "no access_token in response"
@@ -329,14 +379,14 @@ var (
 )
 
 type deviceCodeResponse struct {
-	DeviceCode              string `json:"device_code"`
-	UserCode                string `json:"user_code"`
-	VerificationURI         string `json:"verification_uri"`
-	VerificationURIComplete string `json:"verification_uri_complete"`
-	ExpiresIn               int    `json:"expires_in"`
-	Interval                int    `json:"interval"`
-	Error                   string `json:"error"`
-	ErrorDescription        string `json:"error_description"`
+	DeviceCode              string     `json:"device_code"`
+	UserCode                string     `json:"user_code"`
+	VerificationURI         string     `json:"verification_uri"`
+	VerificationURIComplete string     `json:"verification_uri_complete"`
+	ExpiresIn               int        `json:"expires_in"`
+	Interval                int        `json:"interval"`
+	Error                   oauthError `json:"error"`
+	ErrorDescription        string     `json:"error_description"`
 }
 
 func (o *OAuthSource) requestDeviceCode(ctx context.Context, deviceURL string) (*deviceCodeResponse, error) {
@@ -364,7 +414,7 @@ func (o *OAuthSource) requestDeviceCode(ctx context.Context, deviceURL string) (
 	if parsed.Error != "" || parsed.DeviceCode == "" {
 		detail := parsed.ErrorDescription
 		if detail == "" {
-			detail = parsed.Error
+			detail = string(parsed.Error)
 		}
 		if detail == "" {
 			detail = "no device_code in response"
@@ -408,7 +458,7 @@ func (o *OAuthSource) pollDeviceToken(ctx context.Context, deviceCode string) (*
 	default:
 		detail := parsed.ErrorDescription
 		if detail == "" {
-			detail = parsed.Error
+			detail = string(parsed.Error)
 		}
 		return nil, fmt.Errorf("device login failed: %s", detail)
 	}
