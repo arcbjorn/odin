@@ -146,14 +146,10 @@ func appendResponsesInput(input []json.RawMessage, item responsesInput) []json.R
 }
 
 func (r *Responses) Complete(ctx context.Context, req Request) (*Response, error) {
-	resp, err := r.complete(ctx, req)
-	if err != nil && r.effort.retryWithout(req.Effort, err) {
-		return r.complete(ctx, req)
-	}
-	return resp, err
+	return r.effort.run(req.Effort, func(effort string) (*Response, error) { return r.complete(ctx, req, effort) })
 }
 
-func (r *Responses) complete(ctx context.Context, req Request) (*Response, error) {
+func (r *Responses) complete(ctx context.Context, req Request, effort string) (*Response, error) {
 	body := responsesRequest{
 		Model:        r.model,
 		Instructions: req.System,
@@ -167,7 +163,7 @@ func (r *Responses) complete(ctx context.Context, req Request) (*Response, error
 	if !r.codex {
 		body.MaxOutputTokens = req.MaxTokens
 	}
-	if effort := r.effort.resolve(req.Effort); effort != "" {
+	if effort != "" {
 		body.Reasoning = &responsesReasoning{Effort: effort}
 		body.Reasoning.Summary = "auto"
 		if r.codex {
@@ -245,10 +241,7 @@ func (r *Responses) complete(ctx context.Context, req Request) (*Response, error
 		return nil, &Error{Provider: r.provider, Status: 503, Message: err.Error()}
 	}
 	defer resp.close()
-	payload, err := resp.read()
-	if err != nil {
-		return nil, &Error{Provider: r.provider, Status: 503, Message: err.Error()}
-	}
+	payload, broken := resp.read(responsesDone)
 	// A streamed codex reply is SSE, and the tool call arrives as a sequence
 	// of function_call_arguments.delta events — it is not present, assembled,
 	// in any single JSON object. Project the event stream into a Response
@@ -256,6 +249,9 @@ func (r *Responses) complete(ctx context.Context, req Request) (*Response, error
 	// a stream, so only project on success.
 	if body.Stream && resp.StatusCode == http.StatusOK {
 		out, perr := projectResponsesStream(payload)
+		if perr != nil && broken != nil {
+			return nil, &Error{Provider: r.provider, Status: 503, Message: broken.Error()}
+		}
 		if perr != nil {
 			return nil, &Error{Provider: r.provider, Status: 502, Message: perr.Error()}
 		}
@@ -267,11 +263,14 @@ func (r *Responses) complete(ctx context.Context, req Request) (*Response, error
 			out.Model = r.model
 		}
 		out.RateLimit = parseRateLimitHeaders(resp.Header, r.provider)
-		return out, nil
+		return whole(out)
+	}
+	if broken != nil {
+		return nil, &Error{Provider: r.provider, Status: 503, Message: broken.Error()}
 	}
 	var parsed responsesResponse
 	if err := json.Unmarshal(payload, &parsed); err != nil {
-		return nil, &Error{Provider: r.provider, Status: resp.StatusCode, Message: "invalid json: " + truncate(string(payload), 200)}
+		return nil, unreadable(r.provider, resp.StatusCode, payload)
 	}
 	if resp.StatusCode != http.StatusOK {
 		message := truncate(string(payload), 300)
@@ -312,12 +311,24 @@ func (r *Responses) complete(ctx context.Context, req Request) (*Response, error
 			out.ToolCalls = append(out.ToolCalls, ToolCall{ID: item.CallID, Name: item.Name, Input: json.RawMessage(arguments)})
 		}
 	}
-	if len(out.ToolCalls) > 0 {
-		out.StopReason = StopToolUse
-	} else if parsed.Status == "incomplete" {
+	if parsed.Status == "incomplete" {
 		out.StopReason = StopLength
+	} else if len(out.ToolCalls) > 0 {
+		out.StopReason = StopToolUse
 	}
-	return out, nil
+	return whole(out)
+}
+
+// responsesDone reports whether an event is the last one of a stream.
+func responsesDone(event []byte) bool {
+	if !bytes.Contains(event, []byte(`"response.`)) {
+		return false
+	}
+	var ev struct {
+		Type string `json:"type"`
+	}
+	_ = json.Unmarshal(event, &ev)
+	return ev.Type == "response.completed" || ev.Type == "response.failed" || ev.Type == "response.incomplete"
 }
 
 // projectResponsesStream assembles a Response from a Responses API SSE stream.
@@ -355,10 +366,11 @@ func projectResponsesStream(payload []byte) (*Response, error) {
 		}
 
 		var ev struct {
-			Type   string `json:"type"`
-			ItemID string `json:"item_id"`
-			Delta  string `json:"delta"`
-			Item   struct {
+			Type    string `json:"type"`
+			ItemID  string `json:"item_id"`
+			Delta   string `json:"delta"`
+			Message string `json:"message"`
+			Item    struct {
 				ID     string `json:"id"`
 				Type   string `json:"type"`
 				CallID string `json:"call_id"`
@@ -405,12 +417,18 @@ func projectResponsesStream(payload []byte) (*Response, error) {
 				Output: ev.Response.Usage.OutputTokens,
 				Cached: ev.Response.Usage.InputTokensDetails.CachedTokens,
 			}
-			if ev.Type == "response.failed" && ev.Response.Error != nil {
-				return nil, fmt.Errorf("codex stream failed: %s", ev.Response.Error.Message)
+			if ev.Type == "response.failed" {
+				reason := "no reason given"
+				if ev.Response.Error != nil {
+					reason = ev.Response.Error.Message
+				}
+				return nil, fmt.Errorf("codex stream failed: %s", reason)
 			}
 			if ev.Response.Status == "incomplete" {
 				out.StopReason = StopLength
 			}
+		case "error":
+			return nil, fmt.Errorf("codex stream failed: %s", ev.Message)
 		}
 	}
 
@@ -426,7 +444,7 @@ func projectResponsesStream(payload []byte) (*Response, error) {
 		}
 		out.ToolCalls = append(out.ToolCalls, ToolCall{ID: c.callID, Name: c.name, Input: json.RawMessage(args)})
 	}
-	if len(out.ToolCalls) > 0 {
+	if len(out.ToolCalls) > 0 && out.StopReason != StopLength {
 		out.StopReason = StopToolUse
 	}
 
