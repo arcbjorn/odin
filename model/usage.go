@@ -129,6 +129,8 @@ func (r *Responses) AccountUsage(ctx context.Context) (*AccountUsage, error) {
 	if strings.Contains(base, "/backend-api") {
 		prefix = base + "/wham"
 	}
+	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
 	resp, err := doTokenRequest(ctx, r.http, r.tokens, func(token string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, prefix+"/usage", nil)
 		if err != nil {
