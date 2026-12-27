@@ -108,7 +108,9 @@ func (l *Loop) WithMaxTurns(n int) *Loop {
 
 // Result is the outcome of one Run.
 type Result struct {
-	Text      string
+	Text string
+	// Messages is the conversation with everything that Run added. After an error it ends with the last
+	// step that is complete, so that what the tools did until then is not forgotten.
 	Messages  []model.Message
 	Turns     int
 	Usage     model.Usage
@@ -156,6 +158,7 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 			SessionID: session,
 		})
 		if err != nil {
+			result.Messages = messages
 			return result, fmt.Errorf("turn %d: %w", turn, err)
 		}
 
@@ -169,9 +172,13 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 		messages = append(messages, model.Message{
 			Role:          model.RoleAssistant,
 			Content:       resp.Text,
-			ToolCalls:     resp.ToolCalls,
+			ToolCalls:     sound(resp.ToolCalls),
 			ProviderState: resp.ProviderState,
 		})
+		halfWritten := resp.StopReason == model.StopLength && len(resp.ToolCalls) > 0
+		if halfWritten {
+			l.log.Warn("response hit max_tokens in a tool call", "turn", turn, "max_tokens", l.cfg.MaxTokens)
+		}
 
 		if len(resp.ToolCalls) == 0 {
 			result.Text = resp.Text
@@ -189,7 +196,7 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 			return result, nil
 		}
 
-		for _, call := range resp.ToolCalls {
+		for i, call := range resp.ToolCalls {
 			result.ToolCalls++
 
 			if blocked, reason := guard.check(call); blocked {
@@ -197,11 +204,27 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 					"tool", call.Name, "reason", reason, "turn", turn)
 				result.Text = fmt.Sprintf("Stopped: %s. Last error from %s: %s",
 					reason, call.Name, guard.lastError(call.Name))
+				// Every call needs its result, or no provider takes this history again.
+				for _, left := range resp.ToolCalls[i:] {
+					messages = append(messages, model.Message{
+						Role: model.RoleTool, Content: "Error: not run, " + reason, ToolCallID: left.ID, Name: left.Name,
+					})
+				}
 				result.Messages = messages
 				return result, fmt.Errorf("%w: %s", ErrGuardrail, reason)
 			}
 
-			output, err := l.invoke(ctx, call)
+			var output string
+			var err error
+			switch {
+			case halfWritten:
+				// The last one ends somewhere in the middle, and could still be something that runs.
+				err = fmt.Errorf("not run: the answer reached its limit of %d tokens within the calls. Do it in smaller steps", l.cfg.MaxTokens)
+			case len(call.Input) > 0 && !json.Valid(call.Input):
+				err = errors.New("not run: the input is not valid JSON")
+			default:
+				output, err = l.invoke(ctx, call)
+			}
 			if err != nil {
 				guard.recordFailure(call, err)
 				l.log.Warn("tool call failed", "tool", call.Name, "turn", turn, "error", err)
@@ -210,6 +233,10 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 				output = "Error: " + err.Error()
 			} else {
 				guard.recordSuccess(call)
+				if strings.TrimSpace(output) == "" {
+					// Some providers refuse a result with nothing in it.
+					output = "(empty)"
+				}
 			}
 
 			messages = append(messages, model.Message{
@@ -224,6 +251,18 @@ func (l *Loop) Run(ctx context.Context, history []model.Message) (*Result, error
 	result.Messages = messages
 	result.Text = "Stopped: reached the maximum number of turns without finishing."
 	return result, fmt.Errorf("exceeded max turns (%d)", l.cfg.MaxTurns)
+}
+
+// sound returns the calls as they go into the history. Input that is no JSON would make the whole
+// history unusable for some providers.
+func sound(calls []model.ToolCall) []model.ToolCall {
+	kept := append([]model.ToolCall(nil), calls...)
+	for i := range kept {
+		if !json.Valid(kept[i].Input) {
+			kept[i].Input = json.RawMessage(`{}`)
+		}
+	}
+	return kept
 }
 
 // cutOff says to whoever reads an answer that the rest of it is missing.
@@ -271,10 +310,18 @@ func stampLocalTime(messages []model.Message, now time.Time) {
 	// Only the trailing message is new. Earlier ones were stamped when they
 	// were the trailing message and must keep the time they carry.
 	last := &messages[len(messages)-1]
-	if last.Role != model.RoleUser || strings.HasPrefix(last.Content, localTimeMarker) {
-		return
+	if last.Role == model.RoleUser {
+		last.Content = StampTime(last.Content, now)
 	}
-	last.Content = localTimeMarker + now.Format(localTimeLayout) + "]\n" + last.Content
+}
+
+// StampTime puts the time at which something was said before it, unless it has one. For a message that
+// waited before its turn, whoever received it knows the time, and Run only knows when the turn began.
+func StampTime(text string, at time.Time) string {
+	if strings.HasPrefix(text, localTimeMarker) {
+		return text
+	}
+	return localTimeMarker + at.Format(localTimeLayout) + "]\n" + text
 }
 
 // invoke runs one tool, converting a panic in a handler into an error so one
