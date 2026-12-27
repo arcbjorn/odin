@@ -63,7 +63,7 @@ type Telegram struct {
 	// which is what a gateway built without a runtime gets.
 	switcher ModelSwitcher
 
-	// outbox holds job messages whose delivery failed, retried on each poll.
+	// outbox holds messages whose delivery failed, retried on each poll.
 	outbox *outbox
 
 	// keptSummary names what survives a /new, for the reset report.
@@ -74,36 +74,56 @@ type Telegram struct {
 	// transcriber turns voice notes into text. Nil means voice notes get a
 	// one-line "not wired" reply rather than silence.
 	transcriber Transcriber
-	// loc is the user's zone, for the dates a restored session is stamped with.
+	// loc is the user's zone, for the time that a message is stamped with.
 	loc *time.Location
+
+	// sendPause is before the second try to send something, and twice that before the third.
+	sendPause time.Duration
+
+	// turnLimit is how long the agent may take for one message.
+	turnLimit time.Duration
+
+	// work is the context of everything that answers. It outlives the one of Run
+	// by the grace, so that an answer which is nearly done gets out.
+	work     context.Context
+	endWork  context.CancelCauseFunc
+	grace    time.Duration
+	running  sync.WaitGroup
+	stopping atomic.Bool
 
 	mu       sync.Mutex
 	sessions map[int64]*session
+	// detached are conversations that a /new ended while they were being worked on.
+	detached map[int64][]*session
 	// deletable tracks message IDs per chat that /new may delete to clear the
 	// visible chat. Populated as messages come and go; bounded by
 	// maxTrackedMessages. Guarded by mu.
 	deletable map[int64][]int64
 	offset    int64
+	// known are the messages that the transcript had at the start. Telegram sends
+	// one again if the process ended before it could confirm it.
+	known map[chatMessage]bool
+	// album is the last group of pictures that was answered: each of them comes
+	// as a message of its own.
+	album string
 
 	// richDisabled latches once sendRichMessage proves unavailable, so later
 	// sends skip the doomed rich attempt and go straight to plain text.
 	richDisabled atomic.Bool
 }
 
-// session is one chat's conversation state.
-//
-// Two locks with distinct jobs. busy serializes whole turns so two messages
-// arriving together cannot interleave into one history. mu guards the fields
-// themselves, because session() reads lastSeen for the TTL check while a turn
-// may be writing it — that read happens under the gateway's map lock, not
-// under busy, so busy alone does not order it.
-type session struct {
-	busy sync.Mutex
+type chatMessage struct{ chat, message int64 }
 
+// session is one conversation. Its work is done in order, see enqueue.
+type session struct {
 	mu        sync.Mutex
 	history   []model.Message
 	lastSeen  time.Time
 	startedAt time.Time
+
+	waiting []func()
+	working bool
+	stop    context.CancelCauseFunc // ends the turn that runs, nil between turns
 }
 
 func (s *session) snapshot() []model.Message {
@@ -119,9 +139,13 @@ func (s *session) commit(history []model.Message, now time.Time) {
 	s.lastSeen = now
 }
 
+// idleSince is how long nothing has happened. While something is worked on, that is not at all.
 func (s *session) idleSince(now time.Time) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.working {
+		return 0
+	}
 	return now.Sub(s.lastSeen)
 }
 
@@ -146,7 +170,7 @@ type TelegramConfig struct {
 	// without it /model still reports, it just cannot switch.
 	Switcher ModelSwitcher
 
-	// OutboxPath persists messages a scheduled job could not deliver, so they
+	// OutboxPath persists messages that could not be delivered, so they
 	// survive a restart. Empty keeps the queue in memory for this process.
 	OutboxPath string
 
@@ -166,6 +190,10 @@ type TelegramConfig struct {
 
 	// Location is the user's zone. Defaults to local time.
 	Location *time.Location
+
+	// Grace is how long Run waits for answers when it is asked to stop. What is
+	// not answered by then is taken up at the next start, which needs a Transcript.
+	Grace time.Duration
 }
 
 // Transcriber turns an audio clip into text. Declared here so the gateway
@@ -230,6 +258,7 @@ func NewTelegram(cfg TelegramConfig) (*Telegram, error) {
 		loc = time.Local
 	}
 
+	work, endWork := context.WithCancelCause(context.Background())
 	return &Telegram{
 		token:       cfg.Token,
 		allowed:     allowed,
@@ -245,7 +274,14 @@ func NewTelegram(cfg TelegramConfig) (*Telegram, error) {
 		transcript:  cfg.Transcript,
 		transcriber: cfg.Transcriber,
 		loc:         loc,
+		sendPause:   2 * time.Second,
+		turnLimit:   defaultTurnLimit,
+		work:        work,
+		endWork:     endWork,
+		grace:       cfg.Grace,
+		known:       make(map[chatMessage]bool),
 		sessions:    make(map[int64]*session),
+		detached:    make(map[int64][]*session),
 		deletable:   make(map[int64][]int64),
 		// Slightly longer than the poll timeout so the request itself does not
 		// time out mid-long-poll.
@@ -264,14 +300,25 @@ type update struct {
 		Chat *struct {
 			ID int64 `json:"id"`
 		} `json:"chat"`
-		Text string `json:"text"`
-		Date int64  `json:"date"`
+		Text    string `json:"text"`
+		Caption string `json:"caption"`
+		Date    int64  `json:"date"`
 		// Voice is a Telegram voice note (OGG/Opus). Only the file id and
 		// length are needed; the bytes are fetched on demand.
 		Voice *struct {
 			FileID   string `json:"file_id"`
 			Duration int    `json:"duration"`
 		} `json:"voice"`
+		// What the agent cannot read. Only whether it is there matters.
+		Photo     json.RawMessage `json:"photo"`
+		Document  json.RawMessage `json:"document"`
+		Video     json.RawMessage `json:"video"`
+		VideoNote json.RawMessage `json:"video_note"`
+		Audio     json.RawMessage `json:"audio"`
+		Location  json.RawMessage `json:"location"`
+		Contact   json.RawMessage `json:"contact"`
+		// AlbumID is the same for all pictures that were sent together.
+		AlbumID string `json:"media_group_id"`
 	} `json:"message"`
 
 	// CallbackQuery is a tap on an inline button. Same allowlist and same
@@ -296,13 +343,17 @@ type apiResponse struct {
 	OK          bool            `json:"ok"`
 	Result      json.RawMessage `json:"result"`
 	Description string          `json:"description"`
+	ErrorCode   int             `json:"error_code"`
+	Parameters  struct {
+		RetryAfter int `json:"retry_after"` // seconds
+	} `json:"parameters"`
 }
 
-// Run polls for updates until ctx is cancelled.
 // botCommands is the menu Telegram shows when a user types "/". It is static —
 // the commands are compiled in — so it only changes across deploys.
 var botCommands = []botCommand{
 	{Command: "new", Description: "Clear the chat and start fresh"},
+	{Command: "stop", Description: "Stop the answer that is being worked on"},
 	{Command: "model", Description: "Show or switch the model (list, reset)"},
 }
 
@@ -317,8 +368,12 @@ type botCommand struct {
 	Description string `json:"description"`
 }
 
+// Run polls for updates until ctx is cancelled, and then waits for the answers that are being
+// worked on.
 func (t *Telegram) Run(ctx context.Context) error {
 	t.log.Info("telegram gateway started", "allowed_users", len(t.allowed))
+	defer t.log.Info("telegram gateway stopped")
+	defer t.drain()
 
 	// Register the command menu so the commands are discoverable, but only if
 	// it differs from what the bot already advertises — setMyCommands replaces
@@ -332,7 +387,6 @@ func (t *Telegram) Run(ctx context.Context) error {
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
-			t.log.Info("telegram gateway stopped")
 			return ctx.Err()
 		}
 
@@ -364,12 +418,13 @@ func (t *Telegram) Run(ctx context.Context) error {
 		// already wakes roughly once a minute and only runs when Telegram is
 		// reachable, so it needs no timer of its own — and a queue that is
 		// empty, which is the normal case, costs nothing here.
-		t.outbox.flush(ctx, t.sendWithButtons, time.Now())
+		// One try each: the queue is what tries again, and nothing is heard meanwhile.
+		t.outbox.flush(ctx, func(ctx context.Context, m message) (string, error) { return t.send(ctx, m, 1) }, time.Now())
 
 		// Archive conversations that went quiet, on the same beat. Done here
 		// rather than on the next message so the archival turn runs while
 		// the context is still fresh, not days later when he next writes.
-		t.sweepExpired(ctx)
+		t.sweepExpired()
 	}
 }
 
@@ -416,9 +471,6 @@ func (t *Telegram) handle(ctx context.Context, u update) {
 	if msg == nil || msg.From == nil || msg.Chat == nil {
 		return
 	}
-	if strings.TrimSpace(msg.Text) == "" && msg.Voice == nil {
-		return // non-text: photos, stickers, documents
-	}
 
 	// The allowlist is enforced here, before the agent or the database is
 	// touched. An unknown sender gets no reply at all — a bot that answers
@@ -428,49 +480,108 @@ func (t *Telegram) handle(ctx context.Context, u update) {
 			"user_id", msg.From.ID, "username", msg.From.Username)
 		return
 	}
+	if t.known[chatMessage{msg.Chat.ID, msg.MessageID}] {
+		return
+	}
+
+	attached := false
+	for _, part := range []json.RawMessage{msg.Photo, msg.Document, msg.Video, msg.VideoNote, msg.Audio, msg.Location, msg.Contact} {
+		attached = attached || len(part) > 0
+	}
+	text := msg.Text
+	if attached && strings.TrimSpace(msg.Caption) != "" {
+		text = "[sent with a picture or file that you cannot see]\n" + msg.Caption
+	}
+	inAlbum := msg.AlbumID != "" && msg.AlbumID == t.album
+	t.album = msg.AlbumID
 
 	// Track the incoming message so /new can delete it along with the rest.
 	t.track(msg.Chat.ID, msg.MessageID)
 
-	if msg.Voice != nil {
-		go t.respondVoice(ctx, msg.Chat.ID, msg.MessageID, msg.Voice.FileID, msg.Voice.Duration)
-		return
+	switch {
+	case msg.Voice != nil:
+		t.receive(ctx, msg.Chat.ID, msg.MessageID, transcript.SourceVoice, unheard)
+		t.takeVoice(msg.Chat.ID, msg.MessageID, msg.Voice.FileID, msg.Voice.Duration, arrival(msg.Date))
+	case strings.TrimSpace(text) != "":
+		t.receive(ctx, msg.Chat.ID, msg.MessageID, transcript.SourceChat, text)
+		t.take(msg.Chat.ID, input{id: msg.MessageID, text: text, at: arrival(msg.Date)})
+	case attached && !inAlbum:
+		// Without a word, he would believe that it was understood.
+		t.spawn(func() {
+			t.say(msg.Chat.ID, "I can only read text, so I have not seen that. Write it to me, or send it again with a caption.")
+		})
 	}
-	t.record(ctx, msg.Chat.ID, transcript.RoleUser, transcript.SourceChat, msg.Text, msg.MessageID)
-	go t.respond(ctx, msg.Chat.ID, msg.Text)
 }
 
-// respondVoice fetches a voice note, transcribes it, and runs the transcript
+// receive records a message of the user. From the next poll on, which confirms it to Telegram, the
+// transcript is all that knows of it.
+func (t *Telegram) receive(ctx context.Context, chatID, messageID int64, source, text string) {
+	if isCommand(text) {
+		source = transcript.SourceCommand
+	}
+	t.record(ctx, transcript.Entry{ChatID: chatID, Role: transcript.RoleUser, Source: source, Text: text,
+		MessageID: messageID, Waits: source != transcript.SourceCommand})
+}
+
+// unheard stands in the transcript for a voice note until it is transcribed.
+const unheard = "(a voice note)"
+
+// arrival is the time that Telegram gives a message, or none if it gives none.
+func arrival(date int64) time.Time {
+	if date == 0 {
+		return time.Time{}
+	}
+	return time.Unix(date, 0)
+}
+
+// takeVoice fetches a voice note, transcribes it, and runs the transcript
 // as an ordinary turn. The text reaches the agent framed as machine-made:
 // his words, but not verbatim, so a garbled number is questioned rather
-// than logged.
-func (t *Telegram) respondVoice(ctx context.Context, chatID, messageID int64, fileID string, seconds int) {
+// than logged. All of that in the queue, so that it keeps its place in the
+// conversation.
+func (t *Telegram) takeVoice(chatID, messageID int64, fileID string, seconds int, at time.Time) {
+	sess := t.session(chatID)
+	stopTyping := t.holdTyping(t.work, chatID)
+	t.enqueue(sess, func() {
+		defer stopTyping()
+		if t.stopping.Load() {
+			return
+		}
+		text, problem := t.hear(chatID, fileID)
+		if t.work.Err() != nil {
+			return
+		}
+		if problem != "" {
+			t.reply(chatID, messageID, problem)
+			return
+		}
+		t.note(chatID, messageID, "heard", func(s *transcript.Store, ctx context.Context, chatID, messageID int64) error {
+			return s.Heard(ctx, chatID, messageID, text)
+		})
+		framed := fmt.Sprintf("[voice note, %ds, machine-transcribed — his words, not verbatim; confirm any number before storing it]\n%s", seconds, text)
+		t.turn(sess, chatID, input{id: messageID, text: framed, at: at})
+	})
+}
+
+// hear returns what was said in a voice note, or why that is not known.
+func (t *Telegram) hear(chatID int64, fileID string) (text, problem string) {
 	if t.transcriber == nil {
-		t.reply(ctx, chatID, "Voice notes aren't wired to a transcriber yet — text for now.")
-		return
+		return "", "Voice notes aren't wired to a transcriber yet — text for now."
 	}
-	stopTyping := t.holdTyping(ctx, chatID)
-	audio, err := t.downloadFile(ctx, fileID)
+	audio, err := t.downloadFile(t.work, fileID)
 	if err != nil {
-		stopTyping()
 		t.log.Error("voice note download failed", "chat_id", chatID, "error", err)
-		t.reply(ctx, chatID, "Couldn't fetch that voice note.")
-		return
+		return "", "Couldn't fetch that voice note."
 	}
-	text, err := t.transcriber.Transcribe(ctx, audio, "voice.ogg")
-	stopTyping()
+	text, err = t.transcriber.Transcribe(t.work, audio, "voice.ogg")
 	if err != nil {
 		t.log.Error("voice note transcription failed", "chat_id", chatID, "error", err)
-		t.reply(ctx, chatID, "Couldn't transcribe that voice note.")
-		return
+		return "", "Couldn't transcribe that voice note."
 	}
 	if strings.TrimSpace(text) == "" {
-		t.reply(ctx, chatID, "The voice note came back empty.")
-		return
+		return "", "The voice note came back empty."
 	}
-	t.record(ctx, chatID, transcript.RoleUser, transcript.SourceVoice, text, messageID)
-	framed := fmt.Sprintf("[voice note, %ds, machine-transcribed — his words, not verbatim; confirm any number before storing it]\n%s", seconds, text)
-	t.respond(ctx, chatID, framed)
+	return text, ""
 }
 
 // handleCallback turns a button tap into an ordinary turn.
@@ -503,8 +614,13 @@ func (t *Telegram) handleCallback(ctx context.Context, u update) {
 	// lands, and the agent turn below can take tens of seconds.
 	t.answerCallback(ctx, cb.ID)
 
-	t.record(ctx, cb.Message.Chat.ID, transcript.RoleUser, transcript.SourceButton, text, 0)
-	go t.respond(ctx, cb.Message.Chat.ID, text)
+	// A tap is no message, but it is answered like one, so it needs an id that no message has.
+	id := -u.UpdateID
+	if t.known[chatMessage{cb.Message.Chat.ID, id}] {
+		return
+	}
+	t.receive(ctx, cb.Message.Chat.ID, id, transcript.SourceButton, text)
+	t.take(cb.Message.Chat.ID, input{id: id, text: text})
 }
 
 // answerCallback clears the button's loading state. Best-effort: a failure
@@ -515,58 +631,4 @@ func (t *Telegram) answerCallback(ctx context.Context, id string) {
 	}); err != nil {
 		t.log.Debug("answerCallbackQuery failed", "error", err)
 	}
-}
-
-func (t *Telegram) respond(ctx context.Context, chatID int64, text string) {
-	// Held for the whole handler, the wait for the session lock included: a
-	// follow-up sent mid-turn is queued rather than dropped, and the indicator
-	// is the only sign the user gets that it was received at all.
-	stopTyping := t.holdTyping(ctx, chatID)
-	defer stopTyping()
-
-	sess := t.session(chatID)
-
-	// One turn at a time per chat. Rapid follow-ups queue rather than
-	// interleaving into a corrupted history.
-	sess.busy.Lock()
-	defer sess.busy.Unlock()
-
-	if cmd := strings.TrimSpace(text); strings.HasPrefix(cmd, "/") {
-		name, args, _ := strings.Cut(cmd, " ")
-		switch name {
-		// /new is the single "clear the chat" command; /start is what Telegram
-		// sends when a chat is first opened. Both delete the tracked messages
-		// and reset the conversation.
-		case "/start", "/new":
-			cleared := t.clearChat(ctx, chatID)
-			t.reply(ctx, chatID, t.contextResetReport(cleared))
-			return
-		case "/model":
-			t.reply(ctx, chatID, t.handleModel(ctx, strings.TrimSpace(args)))
-			return
-		}
-		// Any other slash command falls through to the agent as ordinary input.
-	}
-
-	// Work on a copy: the turn runs outside the session lock because it can
-	// take tens of seconds, and holding a lock that long would block the TTL
-	// check for every other chat.
-	history := append(sess.snapshot(), model.Message{Role: model.RoleUser, Content: text})
-
-	reply, updated, err := t.agent.Run(ctx, history)
-	if err != nil {
-		t.log.Error("agent run failed", "chat_id", chatID, "error", err)
-		// Report the blocker rather than going quiet. A guardrail stop or a
-		// dead provider must be visible to the user, not swallowed.
-		if reply == "" {
-			reply = "Something went wrong: " + err.Error()
-		}
-		// The failed turn is simply never committed, so a broken exchange is
-		// not replayed on every subsequent message.
-		t.reply(ctx, chatID, reply)
-		return
-	}
-
-	sess.commit(updated, time.Now())
-	t.reply(ctx, chatID, reply)
 }
